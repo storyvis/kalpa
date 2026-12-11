@@ -284,10 +284,34 @@ impl Dispatcher {
         F: FnOnce(AcceptedJob) -> Fut + Send,
         Fut: Future<Output = ()> + Send,
     {
+        self.generate_with_hooks(request, || async { Ok(()) }, on_accepted)
+            .await
+    }
+
+    /// [`Self::generate_with`], with `on_sending` awaited once the request
+    /// is admitted (its binding and provider permits held), right before it
+    /// is first sent: the last moment at which nothing has left for the
+    /// provider. A caller that must never send twice records there that it
+    /// is about to send (so a crash after it is known as "maybe sent", one
+    /// before it as "not sent"). An `Err` from it sends nothing and is the
+    /// result. Not called for a request refused before admission (an
+    /// unknown model, an unsupported parameter, no permit in time).
+    pub async fn generate_with_hooks<S, SFut, F, Fut>(
+        &self,
+        request: &GenerationRequest,
+        on_sending: S,
+        on_accepted: F,
+    ) -> KalpaResult<GenerationOutput>
+    where
+        S: FnOnce() -> SFut + Send,
+        SFut: Future<Output = KalpaResult<()>> + Send,
+        F: FnOnce(AcceptedJob) -> Fut + Send,
+        Fut: Future<Output = ()> + Send,
+    {
         let stage = std::sync::Mutex::new(Stage::Waiting);
         let result = tokio::time::timeout(
             self.generation_timeout,
-            self.generate_inner(request, &stage, on_accepted),
+            self.generate_inner(request, &stage, on_sending, on_accepted),
         )
         .await;
         match result {
@@ -355,13 +379,16 @@ impl Dispatcher {
         Ok((bound, provider, preq, applied))
     }
 
-    async fn generate_inner<F, Fut>(
+    async fn generate_inner<S, SFut, F, Fut>(
         &self,
         request: &GenerationRequest,
         stage: &std::sync::Mutex<Stage>,
+        on_sending: S,
         on_accepted: F,
     ) -> KalpaResult<GenerationOutput>
     where
+        S: FnOnce() -> SFut + Send,
+        SFut: Future<Output = KalpaResult<()>> + Send,
         F: FnOnce(AcceptedJob) -> Fut + Send,
         Fut: Future<Output = ()> + Send,
     {
@@ -371,6 +398,8 @@ impl Dispatcher {
         let bound = &bound;
 
         let (parent, binding, permit, parent_permit) = self.admit(bound).await?;
+        // Admitted: nothing has been sent yet (the stage is still Waiting).
+        on_sending().await?;
         let start = Instant::now();
 
         let output = |response, provider_request_id| GenerationOutput {
