@@ -922,3 +922,54 @@ async fn a_size_that_disagrees_with_the_ratio_is_refused_for_video() {
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+/// `on_sending` runs once the request is admitted, before it is sent: an
+/// `Err` from it sends nothing and is the result; `Ok` sends as usual.
+#[tokio::test]
+async fn on_sending_runs_before_the_submit_and_can_stop_it() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(veo_done())
+        .mount(&server)
+        .await;
+    let dispatcher = dispatcher(&server);
+    let refused = dispatcher
+        .generate_with_hooks(
+            &video("veo", json!({})),
+            || async { Err(KalpaError::Config("not recorded".into())) },
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, KalpaError::Config(_)), "{refused:?}");
+    let submits = |reqs: Vec<wiremock::Request>| {
+        reqs.iter()
+            .filter(|r| r.url.path().ends_with(":predictLongRunning"))
+            .count()
+    };
+    assert_eq!(
+        submits(server.received_requests().await.unwrap()),
+        0,
+        "nothing sent"
+    );
+    let sending = std::sync::atomic::AtomicU32::new(0);
+    dispatcher
+        .generate_with_hooks(
+            &video("veo", json!({})),
+            || async {
+                assert_eq!(
+                    submits(server.received_requests().await.unwrap()),
+                    0,
+                    "before the submit"
+                );
+                sending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(sending.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(submits(server.received_requests().await.unwrap()), 1);
+}
