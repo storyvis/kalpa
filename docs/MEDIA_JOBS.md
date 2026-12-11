@@ -12,7 +12,7 @@ prevents both, and what a caller does with each outcome.
 |---|---|---|
 | `ContentPolicy(message)` | The provider's safety system refused the prompt or withheld the output. Displays as `content_policy: …`; `status()` is 400. | Yes, but it will be refused again. |
 | `UnsupportedParameter { param, reason, supported }` | A parameter this binding cannot honour as given (a ratio it does not make, too many images, an input it does not take). Nothing was sent. | Not to this binding; another may take it. |
-| `SubmitOutcomeUnknown { provider, provider_slug, source }` | The submit may have been taken up, but kalpa cannot tell: the deadline passed while it was in flight, the connection broke after it was sent, the provider answered 2xx with a body that could not be read, Vertex answered 200 with an operation name that cannot be used, or a submit that itself generates or queues answered 500, 502 or 504 (see below). There is no job to resume. | **No, not blindly.** Check the provider's console or logs, or accept the risk of a second billed run. |
+| `SubmitOutcomeUnknown { provider, provider_slug, source }` | The submit may have been taken up, but kalpa cannot tell: the deadline passed while it was in flight, the connection broke after it was sent, the provider answered 2xx with a body that could not be read, Vertex answered 200 with an operation name that cannot be used, or an Omni call (minutes long) answered 500, 502 or 504 (see below). There is no job to resume. | **No, not blindly.** Check the provider's console or logs, or accept the risk of a second billed run. |
 | `AfterAcceptance { job, cancel_requested, source }` | The provider **accepted** the job (it ran or is running, and may be billed), but the result was not delivered: polling failed past its budget, the deadline passed while polling, or the finished output could not be fetched. `job` is everything needed to resume or cancel it. | **No.** Resume or cancel `job`. |
 | `Partial { response, requested, delivered, reason }` | Only some outputs of a multi-output request were made (e.g. 2 of 4 images). `response` carries the ones that were made, and billed. | **No** for the whole request; ask only for what is missing. |
 | `AdmissionTimeout { provider, provider_slug, waited }` | No admission permit became free within `with_acquire_timeout`. Nothing was sent. | Yes, preferably on another binding. |
@@ -21,21 +21,29 @@ prevents both, and what a caller does with each outcome.
 second copy of work that may already have run?", not "would it succeed". It
 is false for `AfterAcceptance`, `Partial` and `SubmitOutcomeUnknown`, and for
 an `Http` transport error other than a failure to connect or to build the
-request (once a request was sent, the provider may have it). A Vertex access
-token that cannot be minted is an `Auth` error: nothing was sent.
+request (once a request was sent, the provider may have it).
 `KalpaError::accepted_job()` returns the job of an `AfterAcceptance`.
 `KalpaError::status()` gives the HTTP status the error reads as (the
 source's status for `AfterAcceptance` and `SubmitOutcomeUnknown`).
 
-**A 5xx from a generating submit.** Some submits are the generation
-itself (a Gemini or Vertex Omni video, a minutes-long call; a Gemini image
-call; Imagen) or queue it (Vertex Veo, fal). For those, a 500, 502 or 504
-may come after the provider took the request up (a gateway timing out on a
-generation that goes on, a crash after the work was queued), so it is
-`SubmitOutcomeUnknown`. A 503 (overloaded) or 429 is a refusal before
-anything ran, and stays a plain error that is safe to resubmit. A provider
-that reports a job as failed in its reply (an Omni interaction that ended
-without a video) is a known outcome, not an unknown one.
+A Vertex access token that cannot be minted means nothing was sent. The
+OAuth server refusing the credentials (400 `invalid_grant`, 401, 403) is
+`Auth`; the token server being down, slow, unreachable or rate limited is
+`ProviderError { status: 503 }`, which may pass and is safe to fail over.
+
+**A 5xx from an Omni call.** A Gemini or Vertex Omni video is one
+synchronous Interactions call that runs for minutes: a 500, 502 or 504 may
+come while the video is being made or after (a gateway timing out on a
+generation that goes on), so it is `SubmitOutcomeUnknown`. A 503
+(overloaded) or 429 is a refusal before anything ran, and stays a plain
+error that is safe to resubmit. Every other submit is a short call (a
+Gemini image or text call, Nano Banana or Imagen on Vertex, a Veo
+`predictLongRunning` or fal enqueue): a 5xx there is an ordinary failure
+(a failed request is not billed, and a Veo operation or fal queue entry
+exists only on success), safe to fail over; only a broken connection once
+sent, or an unreadable 2xx, is unknown. A provider that reports a job as
+failed in its reply (an Omni interaction that ended without a video) is a
+known outcome, not an unknown one.
 
 The dispatcher retries only explicit 429 rejections at the submit boundary
 (see `retry::is_rate_limit_rejection`): those say the request was not taken.
@@ -116,7 +124,8 @@ match output {
   `AfterAcceptance`, never an orphaned job. A hook that panics (before it
   persisted the job, say) is caught: the job is left running, whatever the
   cancel setting, and returned as `AfterAcceptance` with `cancel_requested:
-  false`, so it can still be persisted from the error.
+  false`, so it can still be persisted from the error. The panic's message
+  is kept in the error's source.
 - A provider that answers in one call reports its id in
   `GenerationOutput::provider_request_id` (a Gemini interaction id); a
   delivery failure after such a call is still `AfterAcceptance` with a job.
@@ -130,8 +139,11 @@ match output {
   as `None`.
 - `GenerationOutput::applied` (`AppliedParams { aspect_ratio, resolution,
   outputs }`) is what the provider was sent: the ratio and resolution a
-  `size` hint became. It is empty from `resume`, and for providers that do
-  not report it.
+  `size` hint became. It is empty for providers that do not report it.
+- `AcceptedJob::applied` carries the same, so the hook can persist what
+  was sent, and `resume` reports the stored job's `applied` in its output.
+  It is left out of the JSON when empty, and jobs stored before it existed
+  read with it empty.
 - `resume` takes the binding's permit (not the provider's) and runs within
   the generation deadline; past it, the error is again `AfterAcceptance`.
 - `cancel` is best effort: a job already rendering may still finish and be
@@ -235,7 +247,10 @@ Two kinds of shape are told apart:
   `GenerationOutput::applied` and logged at `info` level. A size that is
   not `WxH` (or `auto`, meaning "not specified") is refused.
 
-When both are given they must agree (fal images), or the ratio wins.
+When both an `aspect_ratio` and a `size` are given they must be the same
+shape (to within 2%), or the request is refused with `param: "size"`: which
+one was meant is not guessed. This holds for every provider; fal images
+then send both.
 
 | | Ratios | Resolution / size | Count (`n`) | Length (`seconds`) | Input |
 |---|---|---|---|---|---|
@@ -266,8 +281,11 @@ Types and signatures:
   An exhaustive `match` needs arms for them.
 - `FailureKind` has four new variants: `Unauthenticated`, `PermissionDenied`,
   `NotFound`, `Unimplemented`; and `from_google_status`, `from_http_status`.
-- `AcceptedJob` has a new field, `expected_outputs: Option<u32>` (serde
-  default, so stored jobs still read). Struct literals need it.
+- `AcceptedJob` has two new fields, `expected_outputs: Option<u32>` and
+  `applied: AppliedParams` (both serde default and skipped when empty, so
+  stored jobs still read and new ones only grow when there is something to
+  say). Struct literals need them (`applied: Default::default()`).
+- `AppliedParams::is_empty()` is new.
 - `Dispatcher::generate_with`'s hook is async and takes the job by value:
   `FnOnce(AcceptedJob) -> Fut + Send`, `Fut: Future<Output = ()> + Send`.
   A synchronous hook becomes `|job| async move { … }`.
@@ -300,15 +318,19 @@ Errors:
   was sent, an unreadable 2xx submit reply, and an unusable Veo operation
   name are `SubmitOutcomeUnknown` (were a 504, the `Http` error, a 502, a
   `Config` error). `is_safe_to_resubmit` is false for them.
-- A 500, 502 or 504 from a generating or queueing submit (Gemini and Vertex
-  Omni, Gemini image calls, Vertex Veo, Nano Banana and Imagen, the fal
-  queue) is `SubmitOutcomeUnknown` (was a `ProviderError` that was safe to
-  resubmit). A 503 or 429 is unchanged.
+- A 500, 502 or 504 from a Gemini or Vertex Omni call is
+  `SubmitOutcomeUnknown` (was a `ProviderError` that was safe to resubmit).
+  A 503 or 429 is unchanged, and so is a 5xx from every other (short)
+  submit.
 - An `Http` error from a request that could not be built is safe to
-  resubmit; a Vertex token that cannot be minted is `Auth` (was the token
-  request's `Http` error).
+  resubmit.
+- A Vertex token that cannot be minted: the OAuth server refusing the
+  credentials (400/401/403) is `Auth`, as before; the token server failing
+  (5xx, 408, 429, a transport error) is `ProviderError { status: 503 }`
+  (was `Auth` for a 5xx, the `Http` error for a transport failure).
 - A panicking `on_accepted` hook is `AfterAcceptance` with
-  `cancel_requested: false` (the panic used to propagate).
+  `cancel_requested: false`, its message in the source (the panic used to
+  propagate).
 - A multi-image request that partly fails is `Err(Partial)` (was `Ok` with
   fewer images), and so is an async job with fewer outputs than the
   provider said it would make (only providers that honour `n`); `n` above a
@@ -355,8 +377,10 @@ silent snap before it):
   3 is never sent `sampleImageSize`, and an explicit `image_size` other
   than 1K is refused for it.
 - `n` may be a numeric string.
-- fal images send `aspect_ratio` alongside `size` (it used to be dropped),
-  and refuse the two when they disagree.
+- fal images send `aspect_ratio` alongside `size` (it used to be dropped).
+- An `aspect_ratio` with a `size` of another shape is refused (`param:
+  "size"`) on every provider (Veo, Omni, Gemini image and Imagen used to
+  take the ratio and ignore the size's shape).
 - An explicit `aspect_ratio` or `resolution` a provider does not make is
   still refused; `allow_nearest_aspect_ratio` now relaxes the ratio only.
 - Imagen still refuses reference images and `n > 4`: it cannot take them,
