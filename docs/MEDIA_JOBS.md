@@ -12,7 +12,7 @@ prevents both, and what a caller does with each outcome.
 |---|---|---|
 | `ContentPolicy(message)` | The provider's safety system refused the prompt or withheld the output. Displays as `content_policy: …`; `status()` is 400. | Yes, but it will be refused again. |
 | `UnsupportedParameter { param, reason, supported }` | A parameter this binding cannot honour as given (a ratio it does not make, too many images, an input it does not take). Nothing was sent. | Not to this binding; another may take it. |
-| `SubmitOutcomeUnknown { provider, provider_slug, source }` | The submit may have been taken up, but kalpa cannot tell: the deadline passed while it was in flight, the connection broke after it was sent, the provider answered 2xx with a body that could not be read, or Vertex answered 200 with an operation name that cannot be used. There is no job to resume. | **No, not blindly.** Check the provider's console or logs, or accept the risk of a second billed run. |
+| `SubmitOutcomeUnknown { provider, provider_slug, source }` | The submit may have been taken up, but kalpa cannot tell: the deadline passed while it was in flight, the connection broke after it was sent, the provider answered 2xx with a body that could not be read, Vertex answered 200 with an operation name that cannot be used, or a submit that itself generates or queues answered 500, 502 or 504 (see below). There is no job to resume. | **No, not blindly.** Check the provider's console or logs, or accept the risk of a second billed run. |
 | `AfterAcceptance { job, cancel_requested, source }` | The provider **accepted** the job (it ran or is running, and may be billed), but the result was not delivered: polling failed past its budget, the deadline passed while polling, or the finished output could not be fetched. `job` is everything needed to resume or cancel it. | **No.** Resume or cancel `job`. |
 | `Partial { response, requested, delivered, reason }` | Only some outputs of a multi-output request were made (e.g. 2 of 4 images). `response` carries the ones that were made, and billed. | **No** for the whole request; ask only for what is missing. |
 | `AdmissionTimeout { provider, provider_slug, waited }` | No admission permit became free within `with_acquire_timeout`. Nothing was sent. | Yes, preferably on another binding. |
@@ -20,19 +20,31 @@ prevents both, and what a caller does with each outcome.
 `KalpaError::is_safe_to_resubmit()` answers "could sending this again start a
 second copy of work that may already have run?", not "would it succeed". It
 is false for `AfterAcceptance`, `Partial` and `SubmitOutcomeUnknown`, and for
-an `Http` transport error other than a failure to connect (once a request
-was sent, the provider may have it). `KalpaError::accepted_job()` returns the
-job of an `AfterAcceptance`. `KalpaError::status()` gives the HTTP status the
-error reads as (the source's status for `AfterAcceptance` and
-`SubmitOutcomeUnknown`).
+an `Http` transport error other than a failure to connect or to build the
+request (once a request was sent, the provider may have it). A Vertex access
+token that cannot be minted is an `Auth` error: nothing was sent.
+`KalpaError::accepted_job()` returns the job of an `AfterAcceptance`.
+`KalpaError::status()` gives the HTTP status the error reads as (the
+source's status for `AfterAcceptance` and `SubmitOutcomeUnknown`).
+
+**A 5xx from a generating submit.** Some submits are the generation
+itself (a Gemini or Vertex Omni video, a minutes-long call; a Gemini image
+call; Imagen) or queue it (Vertex Veo, fal). For those, a 500, 502 or 504
+may come after the provider took the request up (a gateway timing out on a
+generation that goes on, a crash after the work was queued), so it is
+`SubmitOutcomeUnknown`. A 503 (overloaded) or 429 is a refusal before
+anything ran, and stays a plain error that is safe to resubmit. A provider
+that reports a job as failed in its reply (an Omni interaction that ended
+without a video) is a known outcome, not an unknown one.
 
 The dispatcher retries only explicit 429 rejections at the submit boundary
 (see `retry::is_rate_limit_rejection`): those say the request was not taken.
 
 The `Display` text of these errors is for logs: resource paths
 (`projects/…`, `gs://…`) and key-like words are scrubbed from provider
-messages, and `AfterAcceptance` shows only the last segment of the job's id.
-The full id is in `job`.
+messages and from transport errors (whose text can carry the request URL),
+and `AfterAcceptance` shows only the last segment of the job's id. The full
+id is in `job`.
 
 ### Provider-reported job failures
 
@@ -45,7 +57,7 @@ status. `google.rpc.RetryInfo.retryDelay` in `details` becomes
 | `FailureKind` | From | Error |
 |---|---|---|
 | `ContentPolicy` | Veo `raiMediaFilteredReasons`; a message that says a safety system refused (usage guidelines, Responsible AI, blocked for safety, safety filter, content policy, prohibited content); a fal or OpenAI moderation refusal. Mentioning safety (`safety_settings is invalid`) is not one. | `ContentPolicy` |
-| `InvalidArgument` | code 3, 9, 11; HTTP 400/422; a fal failure whose message says the input was invalid | `ProviderError { status: 400 }` |
+| `InvalidArgument` | code 3, 9, 11; HTTP 400/422; a fal failure whose message says the caller's input was invalid ("validation error", "invalid input", "is not a valid", "must be one of", "field required", …; not a bare "invalid", which a worker error such as "invalid CUDA state" also says) | `ProviderError { status: 400 }` |
 | `Unauthenticated` | code 16, HTTP 401 | `Auth` |
 | `PermissionDenied` | code 7, HTTP 403 | `ProviderError { status: 403 }` |
 | `NotFound` | code 5, HTTP 404 | `ProviderError { status: 404 }` |
@@ -101,13 +113,25 @@ match output {
   toward the generation deadline. The job's cancellation is armed before the
   hook runs: if the deadline passes or the caller drops the call while the
   hook runs, the job is cancelled (when cancelling is on) and the error is
-  `AfterAcceptance`, never an orphaned job.
+  `AfterAcceptance`, never an orphaned job. A hook that panics (before it
+  persisted the job, say) is caught: the job is left running, whatever the
+  cancel setting, and returned as `AfterAcceptance` with `cancel_requested:
+  false`, so it can still be persisted from the error.
 - A provider that answers in one call reports its id in
   `GenerationOutput::provider_request_id` (a Gemini interaction id); a
   delivery failure after such a call is still `AfterAcceptance` with a job.
-- `AcceptedJob::expected_outputs` is the `n` asked for, when above 1 (absent
-  in jobs stored before it existed). A finished job with fewer outputs is
-  `Partial`, from `generate` and from `resume`.
+- `AcceptedJob::expected_outputs` is how many outputs the provider said it
+  will make for the request (`AppliedParams::outputs`), when above 1. It is
+  set only for providers that honour `n` (fal `num_images`; Imagen and
+  Gemini images answer in one call). A provider that makes one output
+  whatever `n` says (Sora) reports nothing, so its job is not held to `n`.
+  A finished job with fewer outputs than expected is `Partial`, from
+  `generate` and from `resume`. Jobs stored before the field existed read
+  as `None`.
+- `GenerationOutput::applied` (`AppliedParams { aspect_ratio, resolution,
+  outputs }`) is what the provider was sent: the ratio and resolution a
+  `size` hint became. It is empty from `resume`, and for providers that do
+  not report it.
 - `resume` takes the binding's permit (not the provider's) and runs within
   the generation deadline; past it, the error is again `AfterAcceptance`.
 - `cancel` is best effort: a job already rendering may still finish and be
@@ -154,11 +178,14 @@ and the job is left running.
 
 The limiter is two-level: a per-binding limiter under a per-provider parent.
 A synchronous call holds both permits until it returns. An async job's
-acceptance counts as a completed call for the provider limiter (so the
-account limit grows back after a 429 burst), then gives the provider permit
-back and holds only its binding permit while it is polled, so a long video
-does not hold the account's capacity away from image calls. Its completion
-latency is fed only to its own binding's limiter.
+acceptance counts as a success for the provider limiter
+(`AimdLimiter::on_accepted`: additive increase, so the account limit grows
+back after a 429 burst, but no latency sample, since a submit's fraction of
+a second says nothing about how long generations take and would make the
+next synchronous image look like a latency spike). It then gives the
+provider permit back and holds only its binding permit while it is polled,
+so a long video does not hold the account's capacity away from image calls.
+Its completion latency is fed only to its own binding's limiter.
 
 So the provider limit bounds submits in flight. Once accepted, the async
 jobs in flight are bounded by the sum of the per-binding limits, not by the
@@ -166,6 +193,13 @@ provider ceiling.
 
 Parameters are checked (`GenerationProvider::validate`) before admission: a
 request a binding would refuse does not wait for a permit first.
+
+`Dispatcher::validate(&request) -> KalpaResult<()>` runs the same check on
+its own: it resolves the model to its binding exactly as `generate` does
+and asks the provider, taking no permit and sending nothing. Call it when a
+job is created (to run later on an executor) to refuse an unsupported
+`aspect_ratio`, a far-off `size` or an unknown model at once, instead of
+queueing a job that is bound to fail.
 
 `Dispatcher::with_acquire_timeout(d)` bounds the admission wait (both
 permits together); `AimdLimiter::acquire_timeout(d)` is the same for one
@@ -189,11 +223,17 @@ Two kinds of shape are told apart:
   become the nearest supported one; it affects the ratio only.
 - **An OpenAI-style `size` (`WxH`) alone is a hint**, since OpenAI's sizes
   are a short fixed list made for its own models. It becomes the nearest
-  ratio the model makes (a tie goes to the first listed: a square size on
-  Veo or Omni is 16:9) and, for Veo and Omni, the resolution at or above its
-  short side (the largest when larger still). The mapping is logged at
-  `info` level. A size that is not `WxH` (or `auto`, meaning "not
-  specified") is refused.
+  ratio the model makes and, for Veo and Omni, the resolution at or above
+  its short side (the largest when larger still). It is a hint, not a
+  guess: a size more than about 16% (0.15 in log ratio) from every
+  supported ratio, or as near one as another, is refused as
+  `UnsupportedParameter { param: "size" }` with the supported ratios. So
+  Sora's 1792x1024 is 16:9 (1.6% off) and gpt-image's 1536x1024 is 4:3 on
+  Imagen, which has no 3:2 (12% off), but a square size on Veo or Omni
+  (exactly between 16:9 and 9:16) and 1000x700 there (22% from 16:9) are
+  refused: send an `aspect_ratio`. What a size became is reported in
+  `GenerationOutput::applied` and logged at `info` level. A size that is
+  not `WxH` (or `auto`, meaning "not specified") is refused.
 
 When both are given they must agree (fal images), or the ratio wins.
 
@@ -231,8 +271,16 @@ Types and signatures:
 - `Dispatcher::generate_with`'s hook is async and takes the job by value:
   `FnOnce(AcceptedJob) -> Fut + Send`, `Fut: Future<Output = ()> + Send`.
   A synchronous hook becomes `|job| async move { … }`.
-- `GenerationProvider::validate(&self, &GenerationRequest) -> KalpaResult<()>`
-  is new, defaulting to `Ok(())`. The dispatcher calls it before admission.
+- `GenerationOutput` (new) has `applied: AppliedParams`; `AppliedParams {
+  aspect_ratio: Option<String>, resolution: Option<String>, outputs:
+  Option<u32> }` is new.
+- `GenerationProvider::validate(&self, &GenerationRequest) ->
+  KalpaResult<AppliedParams>` is new, defaulting to
+  `Ok(AppliedParams::default())`. The dispatcher calls it before admission.
+- `Dispatcher::validate(&self, &GenerationRequest) -> KalpaResult<()>` is
+  new: the same check with no permit and nothing sent.
+- `AimdLimiter::on_accepted(&self, &Permit)` is new (additive increase with
+  no latency sample).
 - `GenerationProvider::cancel`'s default returns an error (was `Ok(())`).
 
 Errors:
@@ -252,16 +300,28 @@ Errors:
   was sent, an unreadable 2xx submit reply, and an unusable Veo operation
   name are `SubmitOutcomeUnknown` (were a 504, the `Http` error, a 502, a
   `Config` error). `is_safe_to_resubmit` is false for them.
+- A 500, 502 or 504 from a generating or queueing submit (Gemini and Vertex
+  Omni, Gemini image calls, Vertex Veo, Nano Banana and Imagen, the fal
+  queue) is `SubmitOutcomeUnknown` (was a `ProviderError` that was safe to
+  resubmit). A 503 or 429 is unchanged.
+- An `Http` error from a request that could not be built is safe to
+  resubmit; a Vertex token that cannot be minted is `Auth` (was the token
+  request's `Http` error).
+- A panicking `on_accepted` hook is `AfterAcceptance` with
+  `cancel_requested: false` (the panic used to propagate).
 - A multi-image request that partly fails is `Err(Partial)` (was `Ok` with
-  fewer images), and so is an async job with fewer outputs than `n`; `n`
-  above a provider's maximum is refused (was clamped).
+  fewer images), and so is an async job with fewer outputs than the
+  provider said it would make (only providers that honour `n`); `n` above a
+  provider's maximum is refused (was clamped).
 - An Omni interaction that completed without a video is a 502 failure (was
   `AfterAcceptance`).
-- A fal `FAILED` status that does not say why is `Unknown` / 502 (was a 400);
-  a fal result fetch refused with 401/403/404 is `AfterAcceptance` (was a
-  terminal failure).
+- A fal `FAILED` status that does not say why, or says so in a worker's
+  terms ("invalid CUDA state"), is `Unknown` / 502 (was a 400); only input
+  validation wording is a 400. A fal result fetch refused with 401/403/404
+  is `AfterAcceptance` (was a terminal failure).
 - `AfterAcceptance`'s display shows the last segment of the job id, and
-  provider messages are scrubbed of `projects/…` and `gs://…` paths.
+  provider messages and transport errors are scrubbed of `projects/…` and
+  `gs://…` paths.
 
 Behaviour:
 
@@ -270,8 +330,9 @@ Behaviour:
   deadline or a dropped caller cancels.
 - A rate-limited poll waits as long as the provider's `Retry-After` (was
   capped at 30 s).
-- An async acceptance raises the provider limit like a completed call (the
-  limit used to stay down after a 429 burst).
+- An async acceptance raises the provider limit (it used to stay down
+  after a 429 burst), without feeding the submit's latency to the latency
+  gradient.
 - Gemini image calls for `n > 1` return images in request order (was
   completion order); `Partial::delivered` counts images (was calls).
 - Vertex polls and cancels a Veo operation in the location its name gives
@@ -284,7 +345,10 @@ silent snap before it):
 
 - A `size` alone is a hint: Sora's 1792x1024 and 1024x1792 become 16:9 and
   9:16 at 1080p on Veo and Omni; gpt-image's 1536x1024 and 1024x1536 become
-  4:3 and 3:4 on Imagen; a square size on Veo or Omni becomes 16:9.
+  4:3 and 3:4 on Imagen. A size more than about 16% from every supported
+  ratio, or tied between two, is refused (`param: "size"`): a square size
+  on Veo or Omni (main snapped it to 16:9), 1000x700 on Veo or Omni.
+  What a size became is in `GenerationOutput::applied`.
 - fal video derives no resolution from `size` (a model that takes none
   refused it); its ratio is the nearest common video ratio.
 - Imagen: a size over 2048 px asks for 2K rather than being refused; Imagen
