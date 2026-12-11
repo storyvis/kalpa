@@ -13,6 +13,7 @@ pub mod factory;
 pub mod generation;
 pub mod http;
 pub mod jobs;
+pub(crate) mod params;
 pub mod provider;
 pub mod providers;
 pub mod ratelimit;
@@ -22,15 +23,16 @@ pub mod types;
 
 pub use catalog::{HttpModelCatalog, ModelCatalog, ModelListing};
 pub use config::{KalpaConfig, Provider, ProviderConfig};
-pub use dispatcher::Dispatcher;
+pub use dispatcher::{Dispatcher, GenerationOutput};
 pub use error::{KalpaError, KalpaResult};
 pub use generation::{
     GenerationRequest, GenerationResponse, Modality, ModelRef, Part, SpeechRequest,
     TranscriptionRequest,
 };
 pub use provider::{
-    CompletionProvider, EmbeddingProvider, GenerationProvider, ImageGenerationProvider, JobHandle,
-    PollStatus, SpeechProvider, SubmitOutcome, TranscriptionProvider, VideoGenerationProvider,
+    AcceptedJob, AppliedParams, CompletionProvider, EmbeddingProvider, FailureKind,
+    GenerationProvider, ImageGenerationProvider, JobFailure, JobHandle, PollStatus, SpeechProvider,
+    SubmitOutcome, TranscriptionProvider, VideoGenerationProvider,
 };
 pub use ratelimit::{AimdConfig, AimdLimiter, BindingSpec, LimiterRegistry, Permit};
 pub use registry::{Binding, ModelInfo, Registry, Resolved};

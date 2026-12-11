@@ -27,7 +27,7 @@ Design goals:
 - Video generation via Fal.ai, OpenAI (Sora) and Google Vertex AI (Veo)
 - Text-to-speech and speech-to-text support (OpenAI TTS/Whisper)
 - Interactive CLI with colored output and progress indicators
-- Async job tracking for long-running generations (queue-based polling)
+- Async job tracking for long-running generations (queue-based polling), with resume and cancel from a stored job handle
 - AIMD concurrency limiter with per-binding and per-provider ceilings
 - Model registry with logical-to-provider binding resolution
 - Retry with exponential backoff for transient failures
@@ -381,7 +381,7 @@ kalpa implements an AIMD (Additive Increase / Multiplicative Decrease) concurren
 - **Additive increase** on successful completions when the limiter was saturated (all permits in use)
 - **Latency-gradient decrease** when observed latency exceeds a threshold ratio over the running baseline (EWMA), catching queue saturation before errors surface
 
-The limiter operates at two levels: a per-provider parent ceiling (shared account quota) and a per-binding limiter (individual model/region). Both permits are held for the entire unit of work.
+The limiter operates at two levels: a per-provider parent ceiling (shared account quota) and a per-binding limiter (individual model/region). A synchronous call holds both permits for its whole life. An async job (Veo, fal, Sora) gives the provider permit back as soon as the provider accepts it and holds only its binding permit while it is polled, so a long video cannot starve short image calls on the same account. `Dispatcher::with_acquire_timeout` bounds the wait for admission; when it passes the call fails with `KalpaError::AdmissionTimeout` having sent nothing, so a router can try another binding.
 
 Default AIMD parameters:
 
@@ -395,6 +395,10 @@ Default AIMD parameters:
 | `latency_threshold` | 2.0x | Latency gradient trip ratio; `f64::INFINITY` disables latency-driven decreases while preserving concurrency bounds and explicit backpressure |
 
 Retry with exponential backoff is also available for transient failures (network errors, 5xx, 429), with configurable max attempts, initial backoff, and multiplier.
+
+### Accepted jobs, errors and media parameters
+
+Once a provider has accepted a job, kalpa never reports a failure to deliver its result as an ordinary error: it is `KalpaError::AfterAcceptance`, carrying a serializable `AcceptedJob` to `Dispatcher::resume` or `Dispatcher::cancel` (resubmitting would start and bill a second generation). Failed polls that may pass (5xx, dropped connections, timeouts) are retried with backoff first; a job whose polls keep failing is handed back, not cancelled. A submit whose fate is unknown (the deadline or a broken connection while it was in flight, an unreadable reply) is `KalpaError::SubmitOutcomeUnknown`, which is not safe to resubmit blindly. Provider verdicts keep their kind (`KalpaError::ContentPolicy`, a 400 for an invalid argument, `RateLimited` for exhausted quota, ...) and the provider's scrubbed message. An explicit `aspect_ratio` or `resolution` is honoured or refused with `KalpaError::UnsupportedParameter`, never dropped or silently snapped; an OpenAI-style `size` alone is a hint, mapped to the nearest ratio the model makes (refused when no ratio is near, as a square is for Veo), and what it became is reported in `GenerationOutput::applied`. `Dispatcher::validate` checks a request without sending it. A multi-image request that only partly succeeds is `KalpaError::Partial` with the images that were made. See [accepted jobs and media parameters](docs/MEDIA_JOBS.md).
 
 ---
 

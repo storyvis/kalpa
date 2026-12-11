@@ -139,6 +139,12 @@ impl AimdLimiter {
         }
     }
 
+    /// [`Self::acquire`], giving up after `timeout` (`None`). Nothing is held
+    /// when it gives up.
+    pub async fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<Permit> {
+        tokio::time::timeout(timeout, self.acquire()).await.ok()
+    }
+
     /// Submit-time back-pressure (429/503/timeout): multiplicative decrease.
     pub fn on_submit_rejected(&self, _retry_after: Option<Duration>) {
         self.decrease();
@@ -152,6 +158,18 @@ impl AimdLimiter {
             self.decrease();
             return;
         }
+        self.increase_if_saturated(permit);
+    }
+
+    /// A submit was accepted for work that runs on (an async job): a success
+    /// for additive increase, but its latency (the submit's, not the
+    /// work's) is not a sample of how long generations take, so it is not
+    /// fed to the latency gradient.
+    pub fn on_accepted(&self, permit: &Permit) {
+        self.increase_if_saturated(permit);
+    }
+
+    fn increase_if_saturated(&self, permit: &Permit) {
         if permit.saturated {
             let config = self.config.read().unwrap();
             let mut cur = self.limit.load(Ordering::Acquire);
@@ -411,6 +429,26 @@ mod tests {
         assert!(p2.saturated());
         l.on_completed(&p2, Duration::from_millis(10));
         assert_eq!(l.limit(), 3); // additive increase
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_increases_without_setting_the_latency_baseline() {
+        let l = AimdLimiter::new(AimdConfig {
+            initial: 2,
+            ..cfg()
+        });
+        let _p1 = l.acquire().await;
+        let p2 = l.acquire().await;
+        // Many fast acceptances...
+        for _ in 0..8 {
+            l.on_accepted(&p2);
+        }
+        assert!(l.limit() > 2);
+        let limit = l.limit();
+        // ...do not make a slow generation look like a latency spike.
+        let p3 = l.acquire().await;
+        l.on_completed(&p3, Duration::from_secs(20));
+        assert!(l.limit() >= limit, "{} < {limit}", l.limit());
     }
 
     #[tokio::test]

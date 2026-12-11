@@ -10,8 +10,8 @@ use crate::auth::{ServiceAccount, VertexAuthToken};
 use crate::error::{KalpaError, KalpaResult};
 use crate::generation::{GenerationRequest, GenerationResponse, Modality, Part};
 use crate::provider::{
-    CompletionProvider, GenerationProvider, ImageGenerationProvider, JobHandle, PollStatus,
-    SubmitOutcome, VideoGenerationProvider,
+    AppliedParams, CompletionProvider, GenerationProvider, ImageGenerationProvider, JobHandle,
+    PollStatus, SubmitOutcome, VideoGenerationProvider,
 };
 use crate::types::{
     CompletionRequest, CompletionResponse, GeneratedImage, GeneratedVideo, ImageGenerationRequest,
@@ -263,7 +263,7 @@ impl VertexProvider {
                         inner.refresh_failed_at = Some(std::time::Instant::now());
                         tracing::warn!(%error, "Vertex AI token refresh failed; the current token is still valid");
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(token_mint_failure(error)),
                 }
             }
         }
@@ -468,51 +468,30 @@ impl ImageGenerationProvider for VertexProvider {
                 .await;
         }
 
-        // Imagen models use :predict format
-        let instances = vec![vertex::types::ImageInstance {
-            prompt: request.prompt.clone(),
-        }];
-
-        let parameters = Some(vertex::types::ImageParameters {
-            sample_count: std::num::NonZeroU64::new(1),
-            aspect_ratio: None,
-            negative_prompt: None,
-        });
-
-        let predict_request = vertex::types::PredictRequest {
-            instances,
-            parameters,
+        // Imagen: `:predict`, with `n` and `size` honoured (or refused).
+        let mut params = serde_json::Map::new();
+        if let Some(n) = request.n {
+            params.insert("n".into(), n.into());
+        }
+        if let Some(size) = &request.size {
+            params.insert("size".into(), size.clone().into());
+        }
+        let unified = GenerationRequest {
+            model: request.model.clone().into(),
+            parts: vec![Part::text(request.prompt.clone())],
+            params: Some(serde_json::Value::Object(params)),
+            response_modalities: Some(vec![Modality::Image]),
         };
-
-        // Make the API call using :predict endpoint (required for Imagen models)
-        let (client, _) = self.auth_snapshot().await?;
-        let response = client
-            .predict(
-                &self.project_id,
-                &self.location,
-                &request.model,
-                &predict_request,
-            )
-            .await
-            .map_err(crate::http::generated_error)?;
-
-        // Extract image data from response
-        let images: Vec<GeneratedImage> = if let Some(predictions) = &response.predictions {
-            predictions
-                .iter()
-                .filter_map(|prediction| {
-                    prediction
-                        .bytes_base64_encoded
-                        .as_ref()
-                        .map(|data| GeneratedImage {
-                            url: None,
-                            b64_data: Some(data.clone()),
-                        })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let images = self
+            .imagen(&request.model, &unified)
+            .await?
+            .parts
+            .into_iter()
+            .filter_map(|p| match p {
+                Part::Image { url, b64_data, .. } => Some(GeneratedImage { url, b64_data }),
+                _ => None,
+            })
+            .collect();
 
         Ok(ImageGenerationResponse {
             images,
@@ -956,31 +935,34 @@ impl GenerationProvider for VertexProvider {
                 "{host}/v1beta1/projects/{}/locations/global/interactions",
                 self.project_id
             );
+            // One call that runs for minutes: a 5xx or a broken connection
+            // may come while the video is being made, or after.
             let interaction = self
                 .post_json(url, &gemini::omni_body(&model, request, false)?)
-                .await?;
-            let part = match gemini::omni_video(&interaction["steps"]) {
-                Some((mime, gemini::OmniVideo::Data(data))) => Part::Video {
+                .await
+                .map_err(|e| e.after_long_generation("vertex", &model))?;
+            let part = match gemini::omni_result("vertex", &model, &interaction, false)? {
+                (mime, gemini::OmniVideo::Data(data)) => Part::Video {
                     url: format!("data:{mime};base64,{data}"),
                     mime: Some(mime),
                 },
-                Some((mime, gemini::OmniVideo::Uri(uri))) => Part::Video {
+                (mime, gemini::OmniVideo::Uri(uri)) => Part::Video {
                     url: uri,
                     mime: Some(mime),
                 },
-                None => {
-                    let status = interaction["status"].as_str().unwrap_or("no status");
-                    return Err(KalpaError::ProviderError {
-                        status: 502,
-                        message: format!("vertex returned no video ({status})"),
-                    });
-                }
             };
-            return Ok(SubmitOutcome::Sync(GenerationResponse {
+            let response = GenerationResponse {
                 model,
                 parts: vec![part],
                 usage: Some(gemini::omni_usage(&interaction, request.params.as_ref())),
-            }));
+            };
+            return Ok(match interaction["id"].as_str() {
+                Some(id) => SubmitOutcome::SyncWithId {
+                    response,
+                    provider_request_id: id.to_string(),
+                },
+                None => SubmitOutcome::Sync(response),
+            });
         }
 
         // Veo: a long-running operation, polled by `poll`.
@@ -988,8 +970,12 @@ impl GenerationProvider for VertexProvider {
             let url = self.model_url(&self.video_location, &model, "predictLongRunning");
             let operation = self.post_json(url, &gemini::veo_body(request)?).await?;
             let name = operation["name"].as_str().unwrap_or_default();
+            // Vertex answered 200: the operation is running. A name that
+            // cannot be used is not a refusal the caller may resubmit after.
+            let name = operation_name(name)
+                .map_err(|e| KalpaError::submit_outcome_unknown("vertex", &model, e))?;
             return Ok(SubmitOutcome::Async(JobHandle {
-                provider_request_id: operation_name(name)?.to_string(),
+                provider_request_id: name.to_string(),
                 poll_url: None,
                 response_url: None,
             }));
@@ -998,48 +984,30 @@ impl GenerationProvider for VertexProvider {
         // A Gemini image model ("Nano Banana"): images in and out through
         // `generateContent`, the same shape the Gemini API speaks.
         if model.starts_with("gemini") && (wants(Modality::Image) || model.contains("image")) {
+            use futures_util::StreamExt;
             let body = gemini::generate_content_body(request)?;
             let url = self.model_url(&self.location, &model, "generateContent");
-            let mut results = Vec::new();
-            for _ in 0..gemini::image_count(request) {
-                let reply = self.post_json(url.clone(), &body).await;
-                results.push(reply.and_then(|v| {
-                    gemini::parse_generate_content(&model, wants(Modality::Image), v)
-                }));
-            }
+            // One image per call, a few at a time.
+            let calls = gemini::image_count(request)?;
+            let results = futures_util::stream::iter(0..calls)
+                .map(|_| async {
+                    self.post_json(url.clone(), &body).await.and_then(|v| {
+                        gemini::parse_generate_content(&model, wants(Modality::Image), v)
+                    })
+                })
+                // In request order (`buffered`, not `buffer_unordered`).
+                .buffered(IMAGE_CALLS_AT_ONCE)
+                .collect::<Vec<_>>()
+                .await;
             return Ok(SubmitOutcome::Sync(gemini::merge_images(results)?));
         }
 
-        let prompt = request.text_prompt()?;
-
         if model.contains("imagen") {
-            let img_req = ImageGenerationRequest {
-                model: model.clone(),
-                prompt,
-                n: Some(1),
-                size: request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("size"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            };
-            let resp = self.generate_image(&img_req).await?;
-            let parts = resp
-                .images
-                .into_iter()
-                .map(|img| Part::Image {
-                    url: img.url,
-                    b64_data: img.b64_data,
-                    mime: Some("image/png".into()),
-                })
-                .collect();
-            Ok(SubmitOutcome::Sync(GenerationResponse {
-                model,
-                parts,
-                usage: None,
-            }))
-        } else {
+            return Ok(SubmitOutcome::Sync(self.imagen(&model, request).await?));
+        }
+
+        let prompt = request.text_prompt()?;
+        {
             let comp_req = CompletionRequest {
                 model: model.clone(),
                 messages: vec![Message {
@@ -1061,14 +1029,17 @@ impl GenerationProvider for VertexProvider {
     }
 
     async fn poll(&self, handle: &JobHandle) -> KalpaResult<PollStatus> {
-        let name = operation_name(&handle.provider_request_id)?;
+        let name = vertex_operation(&handle.provider_request_id)?;
         let model = name
             .split("/models/")
             .nth(1)
             .and_then(|rest| rest.split("/operations/").next())
             .ok_or_else(invalid_operation)?;
-        // Veo operations answer at `:fetchPredictOperation`, not the LRO API.
-        let url = self.model_url(&self.video_location, model, "fetchPredictOperation");
+        // Veo operations answer at `:fetchPredictOperation`, not the LRO
+        // API, in the location the operation names (a resumed job may have
+        // been started by a provider configured for another region).
+        let location = operation_location(name).unwrap_or(&self.video_location);
+        let url = self.model_url(location, model, "fetchPredictOperation");
         let operation = self
             .post_json(url, &serde_json::json!({"operationName": name}))
             .await?;
@@ -1090,6 +1061,230 @@ impl GenerationProvider for VertexProvider {
             parts: vec![part],
             usage: None,
         }))
+    }
+
+    /// Cancel a Veo operation through the long-running-operations API
+    /// (`POST v1/{operation}:cancel`). Vertex documents no cancel for Veo
+    /// in particular; whatever it answers is passed on (an error when it
+    /// refuses), never assumed. Cancelling is best effort: an operation
+    /// already rendering may still finish and be billed.
+    async fn cancel(&self, handle: &JobHandle) -> KalpaResult<()> {
+        let name = vertex_operation(&handle.provider_request_id)?;
+        let location = operation_location(name).unwrap_or(&self.video_location);
+        let host = match &self.base_url {
+            Some(base) => base.clone(),
+            None if location == "global" => "https://aiplatform.googleapis.com".into(),
+            None => format!("https://{location}-aiplatform.googleapis.com"),
+        };
+        self.post_json(format!("{host}/v1/{name}:cancel"), &serde_json::json!({}))
+            .await
+            .map(|_| ())
+    }
+
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
+        let model = request.model.split().1;
+        let wants = |m: Modality| {
+            request
+                .response_modalities
+                .as_ref()
+                .is_some_and(|all| all.contains(&m))
+        };
+        Ok(if model.starts_with("gemini-omni") {
+            gemini::omni_applied(&gemini::omni_body(model, request, false)?)
+        } else if gemini::is_veo(model) || wants(Modality::Video) {
+            gemini::veo_applied(&gemini::veo_body(request)?)
+        } else if model.starts_with("gemini") && (wants(Modality::Image) || model.contains("image"))
+        {
+            let body = gemini::generate_content_body(request)?;
+            gemini::image_applied(&body, Some(gemini::image_count(request)? as u32))
+        } else if model.contains("imagen") {
+            let (body, n) = imagen_body(request)?;
+            AppliedParams::read(
+                &body,
+                &["parameters.aspectRatio"],
+                &["parameters.sampleImageSize"],
+                Some(n),
+            )
+        } else {
+            AppliedParams::default()
+        })
+    }
+}
+
+/// Why a request could not get an access token. Nothing was sent to Vertex
+/// yet, so it is never a transport error that could read as "the request
+/// may have been taken up": the OAuth server refusing the credentials is
+/// [`KalpaError::Auth`] (and a bad configuration stays `Config`), anything
+/// else (the token server down, slow, unreachable) a 503 that may pass, so
+/// the caller can fail over or retry.
+fn token_mint_failure(error: KalpaError) -> KalpaError {
+    match error {
+        KalpaError::Auth(message) => KalpaError::Auth(crate::http::scrub(&format!(
+            "Vertex AI access token could not be minted: {message}"
+        ))),
+        error @ KalpaError::Config(_) => error,
+        other => KalpaError::ProviderError {
+            status: 503,
+            message: crate::http::scrub(&format!(
+                "Vertex AI access token could not be minted (nothing was sent): {other}"
+            )),
+        },
+    }
+}
+
+/// The location an operation name is in (`projects/p/locations/{l}/…`).
+fn operation_location(name: &str) -> Option<&str> {
+    let rest = name.split("/locations/").nth(1)?;
+    rest.split('/').next().filter(|l| !l.is_empty())
+}
+
+/// The handle of a Veo operation, or a clear refusal for anything else (an
+/// Omni interaction is answered in one call, and has nothing to resume).
+fn vertex_operation(id: &str) -> KalpaResult<&str> {
+    if !id.starts_with("projects/") {
+        return Err(KalpaError::Other(
+            "vertex: only a Veo operation can be resumed or cancelled".into(),
+        ));
+    }
+    operation_name(id)
+}
+
+/// The most Gemini image calls one request runs at once.
+const IMAGE_CALLS_AT_ONCE: usize = 4;
+
+/// The most images Imagen makes per request.
+const IMAGEN_MAX_IMAGES: u32 = 4;
+
+/// The `:predict` body for Imagen. `params`: `n` (1–4, `sampleCount`),
+/// `aspect_ratio` (one of Imagen's five ratios, else refused) or `size`
+/// (the nearest of them), `image_size` (Imagen 4: `1K` or `2K`, else 2K
+/// for a size over 1536 px; Imagen 3: 1K only), `negative_prompt`.
+/// Imagen's generate models take no input image: one is refused, not
+/// dropped.
+fn imagen_body(request: &GenerationRequest) -> KalpaResult<(serde_json::Value, u32)> {
+    use crate::params;
+    let model = request.model.split().1;
+    if let Some(part) = request
+        .parts
+        .iter()
+        .find(|p| !matches!(p, Part::Text { .. }))
+    {
+        let kind = match part {
+            Part::Image { .. } => "image",
+            Part::Video { .. } => "video",
+            Part::Audio { .. } => "audio",
+            _ => "input",
+        };
+        return Err(KalpaError::unsupported(
+            kind,
+            format!("{model} takes a text prompt only (no reference or input images); use a Gemini image model to work from images"),
+            &["text"],
+        ));
+    }
+    let params = request.params.as_ref();
+    let n = params::count(params, IMAGEN_MAX_IMAGES)?;
+    let mut parameters = serde_json::json!({"sampleCount": n, "includeRaiReason": true});
+    if let Some(ratio) = params::aspect_ratio(params, params::IMAGEN_RATIOS)? {
+        parameters["aspectRatio"] = ratio.into();
+    }
+    // Only Imagen 4 takes an output size; Imagen 3 makes 1K.
+    let sizes: &[&str] = if model.starts_with("imagen-4") {
+        &["1K", "2K"]
+    } else {
+        &["1K"]
+    };
+    if let Some(named) = params::str_param(params, &["image_size", "imageSize"])? {
+        let size = sizes
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(named))
+            .ok_or_else(|| {
+                KalpaError::unsupported(
+                    "image_size",
+                    format!("{named} is not offered by {model}"),
+                    sizes,
+                )
+            })?;
+        if sizes.len() > 1 {
+            parameters["sampleImageSize"] = (*size).into();
+        }
+    } else if let Some((w, h)) = params::size(params)? {
+        // A size is a hint: 2K for a larger one where the model makes it.
+        if w.max(h) > 1536 && sizes.contains(&"2K") {
+            parameters["sampleImageSize"] = "2K".into();
+        }
+    }
+    if let Some(negative) = params::str_param(params, &["negative_prompt", "negativePrompt"])? {
+        parameters["negativePrompt"] = negative.into();
+    }
+    let body = serde_json::json!({
+        "instances": [{"prompt": request.text_prompt()?}],
+        "parameters": parameters,
+    });
+    Ok((body, n))
+}
+
+/// An Imagen reply: its images, or why there are none. Fewer images than
+/// asked for (the rest withheld by the safety filters) is
+/// [`KalpaError::Partial`], carrying the ones that were made.
+fn parse_imagen(
+    model: &str,
+    requested: u32,
+    reply: serde_json::Value,
+) -> KalpaResult<GenerationResponse> {
+    let predictions = reply["predictions"].as_array().cloned().unwrap_or_default();
+    let parts: Vec<Part> = predictions
+        .iter()
+        .filter_map(|p| {
+            Some(Part::Image {
+                url: None,
+                b64_data: Some(p["bytesBase64Encoded"].as_str()?.to_string()),
+                mime: Some(p["mimeType"].as_str().unwrap_or("image/png").to_string()),
+            })
+        })
+        .collect();
+    let filtered = predictions
+        .iter()
+        .find_map(|p| p["raiFilteredReason"].as_str())
+        .map(crate::http::scrub);
+    let delivered = parts.len() as u32;
+    if delivered == 0 {
+        return Err(match filtered {
+            Some(reason) => {
+                KalpaError::ContentPolicy(format!("vertex: imagen withheld the image: {reason}"))
+            }
+            None => KalpaError::ProviderError {
+                status: 502,
+                message: "vertex: imagen returned no image".into(),
+            },
+        });
+    }
+    let response = GenerationResponse {
+        model: model.to_string(),
+        parts,
+        usage: None,
+    };
+    if delivered < requested {
+        return Err(KalpaError::Partial {
+            response: Box::new(response),
+            requested,
+            delivered,
+            reason: filtered.unwrap_or_else(|| "imagen returned fewer images".into()),
+        });
+    }
+    Ok(response)
+}
+
+impl VertexProvider {
+    /// Imagen through `:predict`, with Vertex's own error message kept.
+    async fn imagen(
+        &self,
+        model: &str,
+        request: &GenerationRequest,
+    ) -> KalpaResult<GenerationResponse> {
+        let (body, n) = imagen_body(request)?;
+        let url = self.model_url(&self.location, model, "predict");
+        let reply = self.post_json(url, &body).await?;
+        parse_imagen(model, n, reply)
     }
 }
 
@@ -1245,5 +1440,94 @@ mod auth_tests {
             .body_json()
             .unwrap();
         assert!(sent["response_format"].get("delivery").is_none());
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_token_that_cannot_be_minted_is_auth_only_when_refused() {
+        let refused = token_mint_failure(KalpaError::Auth("invalid_grant".into()));
+        assert!(matches!(refused, KalpaError::Auth(_)), "{refused:?}");
+        // The token server being down is not a key problem: a 503 that may
+        // pass, safe to resubmit or fail over.
+        let down = token_mint_failure(KalpaError::ProviderError {
+            status: 503,
+            message: "OAuth token exchange failed (502)".into(),
+        });
+        assert!(
+            matches!(down, KalpaError::ProviderError { status: 503, .. }),
+            "{down:?}"
+        );
+        assert!(down.is_safe_to_resubmit());
+        let built = reqwest::Client::new().get("not a url").build().unwrap_err();
+        let unreachable = token_mint_failure(KalpaError::Http(built));
+        assert!(
+            matches!(unreachable, KalpaError::ProviderError { status: 503, .. }),
+            "{unreachable:?}"
+        );
+        assert!(unreachable.is_safe_to_resubmit());
+        // Never read as "may have been sent", even by the Omni path.
+        assert!(matches!(
+            unreachable.after_long_generation("vertex", "omni"),
+            KalpaError::ProviderError { status: 503, .. }
+        ));
+    }
+
+    #[test]
+    fn an_operation_is_reached_in_its_own_location() {
+        assert_eq!(
+            operation_location(
+                "projects/p/locations/europe-west4/publishers/google/models/veo/operations/1"
+            ),
+            Some("europe-west4")
+        );
+        assert_eq!(operation_location("projects/p/operations/1"), None);
+    }
+
+    fn imagen(model: &str, params: serde_json::Value) -> GenerationRequest {
+        GenerationRequest {
+            model: model.into(),
+            parts: vec![Part::text("a fox")],
+            params: Some(params),
+            response_modalities: Some(vec![Modality::Image]),
+        }
+    }
+
+    #[test]
+    fn imagen_3_is_never_sent_an_output_size() {
+        let (body, _) = imagen_body(&imagen(
+            "imagen-3.0-generate-002",
+            json!({"size": "2048x2048"}),
+        ))
+        .unwrap();
+        assert!(
+            body["parameters"].get("sampleImageSize").is_none(),
+            "{body}"
+        );
+        assert!(matches!(
+            imagen_body(&imagen(
+                "imagen-3.0-generate-002",
+                json!({"image_size": "2K"})
+            )),
+            Err(KalpaError::UnsupportedParameter { .. })
+        ));
+        // Imagen 4: a size over 2K is a hint for its largest, not a refusal;
+        // a gpt-image size is the nearest of its ratios.
+        let (body, _) = imagen_body(&imagen(
+            "imagen-4.0-generate-001",
+            json!({"size": "1536x1024"}),
+        ))
+        .unwrap();
+        assert_eq!(body["parameters"]["aspectRatio"], "4:3");
+        let (body, _) = imagen_body(&imagen(
+            "imagen-4.0-generate-001",
+            json!({"size": "4096x4096"}),
+        ))
+        .unwrap();
+        assert_eq!(body["parameters"]["sampleImageSize"], "2K");
     }
 }

@@ -426,7 +426,16 @@ impl GenerationProvider for OpenAIProvider {
                     .and_then(|e| serde_json::to_vec(&serde_json::json!({ "error": e })).ok())
                     .and_then(|body| crate::http::error_message(&body))
                     .unwrap_or_else(|| "the video failed".into());
-                PollStatus::Failed(format!("openai: {reason}"))
+                let lower = reason.to_ascii_lowercase();
+                let kind = if ["moderation", "content_policy", "content policy", "safety"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+                {
+                    crate::provider::FailureKind::ContentPolicy
+                } else {
+                    crate::provider::FailureKind::Unknown
+                };
+                PollStatus::Failed(crate::provider::JobFailure::new(kind, reason))
             }
             "queued" => PollStatus::InQueue { position: None },
             _ => PollStatus::InProgress,
@@ -942,6 +951,7 @@ mod tests {
         let PollStatus::Failed(m) = provider(&server).poll(&handle).await.unwrap() else {
             panic!("not failed")
         };
-        assert_eq!(m, "openai: blocked (moderation_blocked)");
+        assert_eq!(m.message, "blocked (moderation_blocked)");
+        assert_eq!(m.kind, crate::provider::FailureKind::ContentPolicy);
     }
 }

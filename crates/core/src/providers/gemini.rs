@@ -20,13 +20,17 @@ use serde_json::{json, Value};
 use crate::error::{KalpaError, KalpaResult};
 use crate::generation::{GenerationRequest, GenerationResponse, Modality, Part};
 use crate::http::check_response;
-use crate::provider::{GenerationProvider, JobHandle, PollStatus, SubmitOutcome};
+use crate::params::{self, param, str_param};
+use crate::provider::{
+    AcceptedJob, AppliedParams, FailureKind, GenerationProvider, JobFailure, JobHandle, PollStatus,
+    SubmitOutcome,
+};
 use crate::types::Usage;
 
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// The most images one request may ask for (one call each, run together).
-const MAX_IMAGES: u64 = 10;
+pub(crate) const MAX_IMAGES: u32 = 10;
 
 /// Direct Gemini API provider.
 #[derive(Clone)]
@@ -118,49 +122,6 @@ struct PromptFeedback {
 
 // ── request and response mapping, shared with Vertex ──
 
-/// The aspect ratios Gemini image models and Veo take.
-const ASPECT_RATIOS: [(&str, f64); 14] = [
-    ("1:1", 1.0),
-    ("1:4", 0.25),
-    ("4:1", 4.0),
-    ("1:8", 0.125),
-    ("8:1", 8.0),
-    ("2:3", 2.0 / 3.0),
-    ("3:2", 3.0 / 2.0),
-    ("3:4", 3.0 / 4.0),
-    ("4:3", 4.0 / 3.0),
-    ("4:5", 4.0 / 5.0),
-    ("5:4", 5.0 / 4.0),
-    ("9:16", 9.0 / 16.0),
-    ("16:9", 16.0 / 9.0),
-    ("21:9", 21.0 / 9.0),
-];
-
-/// OpenAI's `"1536x1024"` as (width, height).
-fn dimensions(size: &str) -> Option<(u32, u32)> {
-    let (w, h) = size.split_once(['x', 'X'])?;
-    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-/// The nearest aspect ratio Google names, from `allowed`.
-fn nearest_ratio(width: u32, height: u32, allowed: &[&str]) -> &'static str {
-    let want = (width as f64 / height as f64).ln();
-    ASPECT_RATIOS
-        .iter()
-        .filter(|(name, _)| allowed.is_empty() || allowed.contains(name))
-        .min_by(|a, b| (a.1.ln() - want).abs().total_cmp(&(b.1.ln() - want).abs()))
-        .map_or("1:1", |(name, _)| name)
-}
-
-fn param<'a>(params: Option<&'a Value>, names: &[&str]) -> Option<&'a Value> {
-    let params = params?.as_object()?;
-    names
-        .iter()
-        .find_map(|n| params.get(*n))
-        .filter(|v| !v.is_null())
-}
-
 fn bad_request(message: impl Into<String>) -> KalpaError {
     KalpaError::ProviderError {
         status: 400,
@@ -221,9 +182,10 @@ fn input_parts(parts: &[Part]) -> KalpaResult<Vec<Value>> {
 }
 
 /// The `generateContent` body for a request. `params` are read by their
-/// OpenAI names: `size` (`"1536x1024"`: the nearest aspect ratio, and a 2K or
-/// 4K output when it asks for one), `aspect_ratio`, `image_size`,
-/// `temperature`, `seed`, `max_output_tokens`.
+/// OpenAI names: `size` (`"1536x1024"`: its aspect ratio, and a 2K or 4K
+/// output when it asks for one), `aspect_ratio`, `image_size` (also from
+/// `image_config`), `temperature`, `seed`, `max_output_tokens`. A size or
+/// ratio the model does not make is refused (see [`crate::params`]).
 pub(crate) fn generate_content_body(request: &GenerationRequest) -> KalpaResult<Value> {
     let params = request.params.as_ref();
     let mut config = serde_json::Map::new();
@@ -240,15 +202,11 @@ pub(crate) fn generate_content_body(request: &GenerationRequest) -> KalpaResult<
     }
 
     let mut image = serde_json::Map::new();
-    let size = param(params, &["size"])
-        .and_then(Value::as_str)
-        .and_then(dimensions);
-    if let Some(ratio) = param(params, &["aspect_ratio", "aspectRatio"]).and_then(Value::as_str) {
+    let size = params::size(params)?;
+    if let Some(ratio) = params::aspect_ratio(params, params::GEMINI_IMAGE_RATIOS)? {
         image.insert("aspectRatio".into(), ratio.into());
-    } else if let Some((w, h)) = size {
-        image.insert("aspectRatio".into(), nearest_ratio(w, h, &[]).into());
     }
-    if let Some(res) = param(params, &["image_size", "imageSize"]).and_then(Value::as_str) {
+    if let Some(res) = str_param(params, &["image_size", "imageSize"])? {
         image.insert("imageSize".into(), res.into());
     } else if let Some(longest) = size.map(|(w, h)| w.max(h)).filter(|l| *l > 1536) {
         // 1K is every model's default; only a larger ask is spelled out.
@@ -305,7 +263,7 @@ pub(crate) fn parse_generate_content(
     let parsed: GenerateContentResponse =
         serde_json::from_value(body).map_err(|_| KalpaError::ProviderError {
             status: 502,
-            message: "Provider returned an invalid response".into(),
+            message: crate::http::UNREADABLE_RESPONSE.into(),
         })?;
     let usage = parsed.usage_metadata.map(|u| {
         let completion = u.candidates_token_count + u.thoughts_token_count;
@@ -330,8 +288,8 @@ pub(crate) fn parse_generate_content(
         }
     });
     if let Some(reason) = parsed.prompt_feedback.and_then(|f| f.block_reason) {
-        return Err(bad_request(format!(
-            "content_policy: the prompt was blocked ({reason})"
+        return Err(KalpaError::ContentPolicy(format!(
+            "the prompt was blocked ({reason})"
         )));
     }
 
@@ -388,7 +346,7 @@ pub(crate) fn parse_generate_content(
     if wants_image && !has_image {
         let reason = finish.as_deref().unwrap_or("no finish reason");
         return Err(if refused(reason) {
-            bad_request(format!("content_policy: the image was withheld ({reason})"))
+            KalpaError::ContentPolicy(format!("the image was withheld ({reason})"))
         } else {
             KalpaError::ProviderError {
                 status: 502,
@@ -397,8 +355,8 @@ pub(crate) fn parse_generate_content(
         });
     }
     if parts.is_empty() && finish.as_deref().is_some_and(refused) {
-        return Err(bad_request(format!(
-            "content_policy: the output was withheld ({})",
+        return Err(KalpaError::ContentPolicy(format!(
+            "the output was withheld ({})",
             finish.unwrap_or_default()
         )));
     }
@@ -410,20 +368,19 @@ pub(crate) fn parse_generate_content(
     })
 }
 
-/// How many images a request asks for (`n`), within [`MAX_IMAGES`].
-pub(crate) fn image_count(request: &GenerationRequest) -> usize {
-    param(request.params.as_ref(), &["n"])
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .clamp(1, MAX_IMAGES) as usize
+/// How many images a request asks for (`n`): above [`MAX_IMAGES`] is refused.
+pub(crate) fn image_count(request: &GenerationRequest) -> KalpaResult<usize> {
+    params::count(request.params.as_ref(), MAX_IMAGES).map(|n| n as usize)
 }
 
-/// `n` single-image replies as one: every image, the usage summed. A failed
-/// call is dropped while another succeeded (those are billed); with none, the
-/// first failure is the answer.
+/// `n` single-image replies, in request order, as one: every image, the
+/// usage summed. When fewer images came back than calls were made (some
+/// failed), the answer is [`KalpaError::Partial`] carrying the images that
+/// were made (they are billed); with none, the first failure is the answer.
 pub(crate) fn merge_images(
     results: Vec<KalpaResult<GenerationResponse>>,
 ) -> KalpaResult<GenerationResponse> {
+    let requested = results.len() as u32;
     let mut merged: Option<GenerationResponse> = None;
     let mut first_error = None;
     for result in results {
@@ -449,8 +406,20 @@ pub(crate) fn merge_images(
             }
         }
     }
+    let delivered = merged.as_ref().map_or(0, |r| {
+        r.parts
+            .iter()
+            .filter(|p| matches!(p, Part::Image { .. }))
+            .count() as u32
+    });
     match (merged, first_error) {
-        (Some(response), _) => Ok(response),
+        (Some(response), None) => Ok(response),
+        (Some(response), Some(error)) => Err(KalpaError::Partial {
+            response: Box::new(response),
+            requested,
+            delivered,
+            reason: error.to_string(),
+        }),
         (None, Some(error)) => Err(error),
         (None, None) => Err(KalpaError::Other("no generation was attempted".into())),
     }
@@ -461,12 +430,55 @@ pub(crate) fn is_veo(model: &str) -> bool {
     model.starts_with("veo")
 }
 
+/// Veo's resolutions, by the short side of the frame.
+const VEO_RESOLUTIONS: &[(&str, u32)] = &[("720p", 720), ("1080p", 1080), ("4k", 2160)];
+
+/// Refuse every input part but text and (up to `max_images`) images, so
+/// nothing a caller sent is silently left out.
+fn only_text_and_images(
+    request: &GenerationRequest,
+    model: &str,
+    max_images: usize,
+) -> KalpaResult<()> {
+    let mut images = 0;
+    for part in &request.parts {
+        let kind = match part {
+            Part::Text { .. } => continue,
+            Part::Image { .. } => {
+                images += 1;
+                continue;
+            }
+            Part::Video { .. } => "video",
+            Part::Audio { .. } => "audio",
+            Part::Embedding { .. } => "embedding",
+        };
+        return Err(KalpaError::unsupported(
+            kind,
+            format!("{model} takes text and image input only"),
+            &["text", "image"],
+        ));
+    }
+    if images > max_images {
+        return Err(KalpaError::unsupported(
+            "image",
+            format!("{images} input images sent; {model} takes at most {max_images}"),
+            &[],
+        ));
+    }
+    Ok(())
+}
+
 /// The `predictLongRunning` body for a Veo request. `params`: `seconds` (or
 /// `duration`), `size` (`"1280x720"`: aspect ratio and resolution),
-/// `aspect_ratio`, `resolution`, `negative_prompt`. A first input image makes
-/// it image-to-video.
+/// `aspect_ratio` (16:9 or 9:16), `resolution`, `negative_prompt`. One input
+/// image makes it image-to-video; more, or a ratio or size Veo does not
+/// make, is refused.
 pub(crate) fn veo_body(request: &GenerationRequest) -> KalpaResult<Value> {
     let params = request.params.as_ref();
+    let model = request.model.split().1;
+    only_text_and_images(request, model, 1)?;
+    // The poll reads one video: more samples would be billed and lost.
+    params::count(params, 1)?;
     let mut instance = json!({"prompt": request.text_prompt()?});
     let image = request.parts.iter().find_map(|p| match p {
         Part::Image {
@@ -490,41 +502,18 @@ pub(crate) fn veo_body(request: &GenerationRequest) -> KalpaResult<Value> {
     }
 
     let mut parameters = serde_json::Map::new();
-    let size = param(params, &["size"])
-        .and_then(Value::as_str)
-        .and_then(dimensions);
-    if let Some(ratio) = param(params, &["aspect_ratio", "aspectRatio"]).and_then(Value::as_str) {
+    if let Some(ratio) = params::aspect_ratio(params, params::VIDEO_RATIOS)? {
         parameters.insert("aspectRatio".into(), ratio.into());
-    } else if let Some((w, h)) = size {
-        parameters.insert(
-            "aspectRatio".into(),
-            nearest_ratio(w, h, &["16:9", "9:16"]).into(),
-        );
     }
-    if let Some(res) = param(params, &["resolution"]).and_then(Value::as_str) {
-        parameters.insert("resolution".into(), res.into());
-    } else if let Some((w, h)) = size {
-        let short = w.min(h);
-        let res = if short > 1080 {
-            "4k"
-        } else if short > 720 {
-            "1080p"
-        } else {
-            "720p"
-        };
+    if let Some(res) = params::resolution(params, VEO_RESOLUTIONS)? {
         parameters.insert("resolution".into(), res.into());
     }
-    let seconds = param(params, &["seconds", "duration"]).and_then(|s| match s {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    });
-    if let Some(seconds) = seconds {
+    // The lengths a Veo model takes differ by model; Vertex refuses one it
+    // does not (400, with its reason), so the number is passed as asked.
+    if let Some(seconds) = params::seconds(params)? {
         parameters.insert("durationSeconds".into(), seconds.into());
     }
-    if let Some(negative) =
-        param(params, &["negative_prompt", "negativePrompt"]).and_then(Value::as_str)
-    {
+    if let Some(negative) = str_param(params, &["negative_prompt", "negativePrompt"])? {
         parameters.insert("negativePrompt".into(), negative.into());
     }
 
@@ -535,10 +524,66 @@ pub(crate) fn veo_body(request: &GenerationRequest) -> KalpaResult<Value> {
     Ok(body)
 }
 
+/// What a refusal by a safety system says: Google's "violates … usage
+/// guidelines" / Responsible AI wording, and the filters' own names. A
+/// message that only *mentions* safety (`safety_settings is invalid`) is not
+/// one.
+const SAFETY_REFUSALS: &[&str] = &[
+    "usage guidelines",
+    "responsible ai",
+    "blocked by safety",
+    "blocked for safety",
+    "safety filter",
+    "safety system",
+    "content policy",
+    "content_policy",
+    "prohibited content",
+    "raimediafiltered",
+];
+
+/// Whether a provider message is a safety refusal (see [`SAFETY_REFUSALS`]).
+pub(crate) fn is_safety_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    SAFETY_REFUSALS.iter().any(|w| lower.contains(w))
+}
+
+/// A Google error object as a classified failure. The canonical `status`
+/// name (`"RESOURCE_EXHAUSTED"`) is preferred to the numeric `code`; a code
+/// of 100 or more is an HTTP status. `google.rpc.RetryInfo.retryDelay` in
+/// `details` becomes `retry_after`. A safety refusal is a content-policy
+/// failure, whatever its code.
+pub(crate) fn google_failure(error: &Value) -> JobFailure {
+    let message = error["message"].as_str().unwrap_or("the job failed");
+    let kind = if is_safety_refusal(message) {
+        FailureKind::ContentPolicy
+    } else {
+        error["status"]
+            .as_str()
+            .and_then(FailureKind::from_google_status)
+            .or_else(|| {
+                error["code"]
+                    .as_str()
+                    .and_then(FailureKind::from_google_status)
+            })
+            .or_else(|| error["code"].as_i64().map(FailureKind::from_google_code))
+            .unwrap_or(FailureKind::Unknown)
+    };
+    let mut failure = JobFailure::new(kind, message);
+    failure.retry_after = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d["retryDelay"].as_str())
+        .and_then(|d| d.trim().strip_suffix('s'))
+        .and_then(|d| d.parse::<f64>().ok())
+        .and_then(|d| std::time::Duration::try_from_secs_f64(d).ok());
+    failure
+}
+
 /// What a polled Veo operation says.
 pub(crate) enum VeoState {
     Running,
-    Failed(String),
+    Failed(JobFailure),
     /// Where the video is: a URI to fetch, or its bytes (base64) and type.
     Uri(String),
     Inline {
@@ -553,8 +598,8 @@ pub(crate) fn veo_state(operation: &Value) -> VeoState {
     if operation["done"] != true {
         return VeoState::Running;
     }
-    if let Some(message) = operation["error"]["message"].as_str() {
-        return VeoState::Failed(crate::http::scrub(message));
+    if operation["error"].is_object() {
+        return VeoState::Failed(google_failure(&operation["error"]));
     }
     let response = &operation["response"];
     let gemini = &response["generateVideoResponse"];
@@ -579,11 +624,14 @@ pub(crate) fn veo_state(operation: &Value) -> VeoState {
         .into_iter()
         .find_map(|r| r["raiMediaFilteredReasons"][0].as_str());
     VeoState::Failed(match filtered {
-        Some(reason) => format!(
-            "content_policy: the video was withheld: {}",
-            crate::http::scrub(reason)
+        Some(reason) => JobFailure::new(
+            FailureKind::ContentPolicy,
+            format!("the video was withheld: {reason}"),
         ),
-        None => "the operation finished without a video".into(),
+        None => JobFailure::new(
+            FailureKind::Unknown,
+            "the operation finished without a video",
+        ),
     })
 }
 
@@ -597,49 +645,51 @@ const OMNI_TOKENS_PER_SECOND: [(&str, u32); 4] = [
     ("4k", 17_376),
 ];
 
-/// The resolution and length (seconds) an Omni request asks for.
-fn omni_shape(params: Option<&Value>) -> (&'static str, u32) {
-    let named = param(params, &["resolution"])
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
-    let short = param(params, &["size"])
-        .and_then(Value::as_str)
-        .and_then(dimensions)
-        .map(|(w, h)| w.min(h));
-    let resolution = OMNI_TOKENS_PER_SECOND
-        .iter()
-        .map(|(name, _)| *name)
-        .find(|name| named.as_deref() == Some(name))
-        .unwrap_or(match short {
-            Some(s) if s > 1080 => "4k",
-            Some(s) if s > 720 => "1080p",
-            Some(s) if s < 720 => "360p",
-            _ => "720p",
-        });
-    let seconds = param(params, &["seconds", "duration"])
-        .and_then(|s| match s {
-            Value::Number(n) => n.as_u64(),
-            Value::String(s) => s.trim().trim_end_matches('s').parse().ok(),
-            _ => None,
-        })
-        .unwrap_or(10)
-        .clamp(3, 15) as u32;
-    (resolution, seconds)
+/// Omni's resolutions, by the short side of the frame.
+const OMNI_RESOLUTIONS: &[(&str, u32)] =
+    &[("360p", 360), ("720p", 720), ("1080p", 1080), ("4k", 2160)];
+
+/// The lengths an Omni video may be, in whole seconds.
+const OMNI_SECONDS: std::ops::RangeInclusive<u32> = 3..=15;
+
+/// The resolution and length (seconds) an Omni request asks for: 720p and
+/// 10 s when it does not say; anything Omni does not make is refused.
+fn omni_shape(params: Option<&Value>) -> KalpaResult<(&'static str, u32)> {
+    let resolution = params::resolution(params, OMNI_RESOLUTIONS)?.unwrap_or("720p");
+    let seconds = params::seconds(params)?.unwrap_or(10);
+    if !OMNI_SECONDS.contains(&seconds) {
+        return Err(KalpaError::unsupported(
+            "seconds",
+            format!("{seconds} s requested; Omni makes 3 to 15 s"),
+            &[],
+        ));
+    }
+    Ok((resolution, seconds))
 }
 
 /// The Interactions body for an Omni video. `params`: `seconds` (or
 /// `duration`; 3–15, default 10), `size` (`"1280x720"`: aspect ratio and
-/// resolution), `aspect_ratio`, `resolution`. An input image makes it
-/// image-to-video. `by_reference`: ask for the video as a file to fetch
-/// (the Gemini API, where an inline one is limited to a few megabytes);
-/// Vertex delivers a reference only to a storage bucket, so it is asked
-/// for the bytes.
+/// resolution), `aspect_ratio` (16:9 or 9:16), `resolution`. An input image
+/// makes it image-to-video. Video, audio or a negative prompt (which Omni
+/// does not take) are refused, not dropped. `by_reference`: ask for the
+/// video as a file to fetch (the Gemini API, where an inline one is limited
+/// to a few megabytes); Vertex delivers a reference only to a storage
+/// bucket, so it is asked for the bytes.
 pub(crate) fn omni_body(
     model: &str,
     request: &GenerationRequest,
     by_reference: bool,
 ) -> KalpaResult<Value> {
     let params = request.params.as_ref();
+    only_text_and_images(request, model, usize::MAX)?;
+    params::count(params, 1)?;
+    if param(params, &["negative_prompt", "negativePrompt"]).is_some() {
+        return Err(KalpaError::unsupported(
+            "negative_prompt",
+            "Omni takes no negative prompt; say what to avoid in the prompt",
+            &[],
+        ));
+    }
     let mut input = Vec::new();
     for part in &request.parts {
         match part {
@@ -660,10 +710,11 @@ pub(crate) fn omni_body(
                 };
                 input.push(json!({"type": "image", "data": data, "mime_type": mime}));
             }
+            // Refused above.
             _ => {}
         }
     }
-    let (resolution, seconds) = omni_shape(params);
+    let (resolution, seconds) = omni_shape(params)?;
     let mut format = json!({
         "type": "video",
         "resolution": resolution,
@@ -672,15 +723,136 @@ pub(crate) fn omni_body(
     if by_reference {
         format["delivery"] = "uri".into();
     }
-    if let Some(ratio) = param(params, &["aspect_ratio", "aspectRatio"]).and_then(Value::as_str) {
+    if let Some(ratio) = params::aspect_ratio(params, params::VIDEO_RATIOS)? {
         format["aspect_ratio"] = ratio.into();
-    } else if let Some((w, h)) = param(params, &["size"])
-        .and_then(Value::as_str)
-        .and_then(dimensions)
-    {
-        format["aspect_ratio"] = nearest_ratio(w, h, &["16:9", "9:16"]).into();
     }
     Ok(json!({"model": model, "input": input, "response_format": format}))
+}
+
+/// Veo and Imagen are not served by the Gemini API any more: refused, so
+/// the caller can move to a binding that serves them (Vertex), not sent
+/// somewhere wrong.
+fn unserved(model: &str) -> KalpaResult<()> {
+    let (family, instead) = if is_veo(model) {
+        ("Veo", "a gemini-omni model, or Veo on Vertex")
+    } else if model.starts_with("imagen") {
+        ("Imagen", "a Gemini image model, or Imagen on Vertex")
+    } else {
+        return Ok(());
+    };
+    Err(KalpaError::ProviderError {
+        status: 404,
+        message: format!(
+            "gemini: {model} is not served by the Gemini API ({family} was shut down there); use {instead}"
+        ),
+    })
+}
+
+/// What an Omni body asks for.
+pub(crate) fn omni_applied(body: &Value) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["response_format.aspect_ratio"],
+        &["response_format.resolution"],
+        None,
+    )
+}
+
+/// What a `generateContent` image body asks for.
+pub(crate) fn image_applied(body: &Value, outputs: Option<u32>) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["generationConfig.imageConfig.aspectRatio"],
+        &["generationConfig.imageConfig.imageSize"],
+        outputs,
+    )
+}
+
+/// What a Veo body asks for.
+pub(crate) fn veo_applied(body: &Value) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["parameters.aspectRatio"],
+        &["parameters.resolution"],
+        None,
+    )
+}
+
+/// Whether an interaction has ended (with or without a video).
+fn interaction_ended(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "incomplete")
+}
+
+/// The video of an interaction, or why there is none:
+///
+/// - ended without one (`failed`, `cancelled`, or `completed`/`incomplete`
+///   with no video): its classified failure; the job is over.
+/// - still running (`in_progress`, …): [`KalpaError::AfterAcceptance`] with
+///   its id when `resumable` (the Gemini API can be asked again), else
+///   [`KalpaError::SubmitOutcomeUnknown`] (Vertex offers no way back to it).
+pub(crate) fn omni_result(
+    provider: &str,
+    model: &str,
+    interaction: &Value,
+    resumable: bool,
+) -> KalpaResult<(String, OmniVideo)> {
+    if let Some(video) = omni_video(&interaction["steps"]) {
+        return Ok(video);
+    }
+    let status = interaction["status"].as_str().unwrap_or("no status");
+    if interaction_ended(status) || status == "no status" {
+        return Err(interaction_failure(interaction).into_error(provider));
+    }
+    let running = KalpaError::ProviderError {
+        status: 502,
+        message: format!("{provider}: the interaction is still {status}, with no video yet"),
+    };
+    match interaction["id"].as_str() {
+        Some(id) if resumable => Err(KalpaError::after_acceptance(
+            AcceptedJob {
+                provider: provider.into(),
+                provider_slug: model.into(),
+                region: None,
+                handle: JobHandle {
+                    provider_request_id: id.into(),
+                    poll_url: None,
+                    response_url: None,
+                },
+                expected_outputs: None,
+                applied: Default::default(),
+            },
+            running,
+        )),
+        _ => Err(KalpaError::submit_outcome_unknown(provider, model, running)),
+    }
+}
+
+/// Why an ended interaction has no video.
+fn interaction_failure(interaction: &Value) -> JobFailure {
+    let status = interaction["status"].as_str().unwrap_or("no status");
+    if !interaction["error"].is_object() && !matches!(status, "failed" | "cancelled") {
+        return JobFailure::new(
+            FailureKind::Unknown,
+            format!("the interaction ended without a video ({status})"),
+        );
+    }
+    let mut failure = google_failure(&interaction["error"]);
+    if status == "cancelled" && failure.kind == FailureKind::Unknown {
+        failure.kind = FailureKind::Cancelled;
+    }
+    failure
+}
+
+/// An interaction id sent back in a path: letters, digits, `_`, `-`, `.`.
+fn interaction_id(id: &str) -> KalpaResult<&str> {
+    let ok = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+    ok.then_some(id)
+        .ok_or_else(|| KalpaError::Config("Invalid interaction id".into()))
 }
 
 /// The video in an interaction: `(mime, data or uri)` from the model's
@@ -705,6 +877,7 @@ pub(crate) fn omni_video(value: &Value) -> Option<(String, OmniVideo)> {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum OmniVideo {
     Data(String),
     Uri(String),
@@ -726,7 +899,7 @@ pub(crate) fn omni_usage(interaction: &Value, params: Option<&Value>) -> Usage {
     let completion = match output {
         Some(output) => output + thoughts,
         None => {
-            let (resolution, seconds) = omni_shape(params);
+            let (resolution, seconds) = omni_shape(params).unwrap_or(("720p", 10));
             let per_second = OMNI_TOKENS_PER_SECOND
                 .iter()
                 .find(|(name, _)| *name == resolution)
@@ -785,6 +958,9 @@ impl GeminiProvider {
         body: &Value,
     ) -> KalpaResult<GenerationResponse> {
         let url = format!("{}/models/{model}:generateContent", self.base_url);
+        // A short call: a 5xx is an ordinary failure (a failed request is
+        // not billed). A broken connection once sent, or an unreadable 2xx,
+        // is read by the dispatcher as an unknown outcome.
         let resp = self
             .http
             .post(&url)
@@ -792,8 +968,8 @@ impl GeminiProvider {
             .json(body)
             .send()
             .await?;
-        let resp = check_response(resp, "gemini").await?;
-        parse_generate_content(model, wants_image, crate::http::read_json(resp).await?)
+        let reply = crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await?;
+        parse_generate_content(model, wants_image, reply)
     }
 
     /// A finished video's bytes as a `data:` URL part. The file is fetched
@@ -845,6 +1021,21 @@ impl GeminiProvider {
         }
         Err(invalid())
     }
+
+    /// [`Self::video`], tried once more after a rate limit (waiting as
+    /// asked, at most 10 s) or a transient failure (1 s).
+    async fn video_with_retry(&self, uri: &str) -> KalpaResult<Part> {
+        let wait = match self.video(uri).await {
+            Ok(part) => return Ok(part),
+            Err(KalpaError::RateLimited(limit)) => limit
+                .retry_after
+                .unwrap_or(std::time::Duration::from_secs(1)),
+            Err(error) if crate::retry::is_retryable(&error) => std::time::Duration::from_secs(1),
+            Err(error) => return Err(error),
+        };
+        tokio::time::sleep(wait.min(std::time::Duration::from_secs(10))).await;
+        self.video(uri).await
+    }
 }
 
 #[async_trait]
@@ -855,56 +1046,72 @@ impl GenerationProvider for GeminiProvider {
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let model = request.model.split().1;
+        // The parameters are checked as the bodies are built below (and by
+        // the dispatcher before admission); only the model refusal is not.
+        unserved(model)?;
         if wants_video(model, request) {
-            let resp = self
-                .http
-                .post(format!("{}/interactions", self.base_url))
-                .header("x-goog-api-key", self.key())
-                .json(&omni_body(model, request, true)?)
-                .send()
-                .await?;
-            let resp = check_response(resp, "gemini").await?;
-            let interaction: Value = crate::http::read_json(resp).await?;
-            let part = match omni_video(&interaction["steps"]) {
-                Some((mime, OmniVideo::Data(data))) => Part::Video {
+            let body = omni_body(model, request, true)?;
+            // One call that runs for minutes: a 5xx or a broken connection
+            // may come while the video is being made, or after.
+            let interaction: Value = async {
+                let resp = self
+                    .http
+                    .post(format!("{}/interactions", self.base_url))
+                    .header("x-goog-api-key", self.key())
+                    .json(&body)
+                    .send()
+                    .await?;
+                crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await
+            }
+            .await
+            .map_err(|e| e.after_long_generation("gemini", model))?;
+            let id = interaction["id"].as_str().map(str::to_string);
+            let part = match omni_result("gemini", model, &interaction, true)? {
+                (mime, OmniVideo::Data(data)) => Part::Video {
                     url: format!("data:{mime};base64,{data}"),
                     mime: Some(mime),
                 },
-                // The video exists and is billed by now. A rate limit on
-                // fetching it must not read as a refused submission, which a
-                // caller may send again: one more try, then a plain failure.
-                Some((_, OmniVideo::Uri(uri))) => match self.video(&uri).await {
-                    Err(KalpaError::RateLimited(limit)) => {
-                        let wait = limit
-                            .retry_after
-                            .unwrap_or(std::time::Duration::from_secs(1));
-                        tokio::time::sleep(wait.min(std::time::Duration::from_secs(10))).await;
-                        self.video(&uri).await.map_err(|e| match e {
-                            KalpaError::RateLimited(limit) => KalpaError::ProviderError {
+                // The video exists and is billed by now: a failed fetch must
+                // not read as a failed submission, which a caller may send
+                // again. One more try, then the job, to resume from.
+                (_, OmniVideo::Uri(uri)) => match self.video_with_retry(&uri).await {
+                    Ok(part) => part,
+                    Err(error) => {
+                        return Err(KalpaError::after_acceptance(
+                            AcceptedJob {
+                                provider: "gemini".into(),
+                                provider_slug: model.into(),
+                                region: None,
+                                handle: JobHandle {
+                                    provider_request_id: id.unwrap_or_else(|| uri.clone()),
+                                    poll_url: None,
+                                    response_url: Some(uri),
+                                },
+                                expected_outputs: None,
+                                applied: Default::default(),
+                            },
+                            KalpaError::ProviderError {
                                 status: 502,
                                 message: format!(
-                                    "gemini generated the video but its download was refused: {}",
-                                    limit.message
+                                    "gemini generated the video but its download failed: {error}"
                                 ),
                             },
-                            other => other,
-                        })?
+                        ))
                     }
-                    other => other?,
                 },
-                None => {
-                    let status = interaction["status"].as_str().unwrap_or("no status");
-                    return Err(KalpaError::ProviderError {
-                        status: 502,
-                        message: format!("gemini returned no video ({status})"),
-                    });
-                }
             };
-            return Ok(SubmitOutcome::Sync(GenerationResponse {
+            let response = GenerationResponse {
                 model: model.to_string(),
                 parts: vec![part],
                 usage: Some(omni_usage(&interaction, request.params.as_ref())),
-            }));
+            };
+            return Ok(match id {
+                Some(provider_request_id) => SubmitOutcome::SyncWithId {
+                    response,
+                    provider_request_id,
+                },
+                None => SubmitOutcome::Sync(response),
+            });
         }
 
         let wants_image = request
@@ -912,30 +1119,116 @@ impl GenerationProvider for GeminiProvider {
             .as_ref()
             .is_some_and(|m| m.contains(&Modality::Image));
         let body = generate_content_body(request)?;
-        let calls = if wants_image { image_count(request) } else { 1 };
+        let calls = if wants_image {
+            image_count(request)?
+        } else {
+            1
+        };
         let response = if calls == 1 {
             self.generate(model, wants_image, &body).await?
         } else {
             // One image per call: the calls run together, and stop with
             // this future (a dropped set aborts its tasks).
             let mut set = tokio::task::JoinSet::new();
-            for _ in 0..calls {
+            for index in 0..calls {
                 let (this, model, body) = (self.clone(), model.to_string(), body.clone());
-                set.spawn(async move { this.generate(&model, wants_image, &body).await });
+                set.spawn(async move { (index, this.generate(&model, wants_image, &body).await) });
             }
             let mut results = Vec::with_capacity(calls);
             while let Some(joined) = set.join_next().await {
-                results.push(joined.unwrap_or_else(|e| Err(KalpaError::Other(e.to_string()))));
+                results.push(
+                    joined.unwrap_or_else(|e| (usize::MAX, Err(KalpaError::Other(e.to_string())))),
+                );
             }
-            merge_images(results)?
+            // In request order, whichever finished first.
+            results.sort_by_key(|(index, _)| *index);
+            merge_images(results.into_iter().map(|(_, r)| r).collect())?
         };
         Ok(SubmitOutcome::Sync(response))
     }
 
-    async fn poll(&self, _handle: &JobHandle) -> KalpaResult<PollStatus> {
-        Err(KalpaError::Other(
-            "gemini is synchronous; poll not supported".into(),
-        ))
+    /// Everything submit would refuse before sending: Veo and Imagen (not
+    /// served by the Gemini API), and the request's parameters.
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
+        let model = request.model.split().1;
+        unserved(model)?;
+        if wants_video(model, request) {
+            return omni_body(model, request, true).map(|body| omni_applied(&body));
+        }
+        let body = generate_content_body(request)?;
+        let outputs = if request
+            .response_modalities
+            .as_ref()
+            .is_some_and(|m| m.contains(&Modality::Image))
+        {
+            Some(image_count(request)? as u32)
+        } else {
+            None
+        };
+        Ok(image_applied(&body, outputs))
+    }
+
+    /// Resume an Omni video whose delivery failed after it was made: fetch
+    /// its file again when the handle has one, else read the interaction
+    /// (`GET /interactions/{id}`, which carries the video inline).
+    async fn poll(&self, handle: &JobHandle) -> KalpaResult<PollStatus> {
+        if let Some(uri) = &handle.response_url {
+            let part = self.video(uri).await?;
+            return Ok(PollStatus::Completed(GenerationResponse {
+                model: String::new(),
+                parts: vec![part],
+                usage: None,
+            }));
+        }
+        let id = interaction_id(&handle.provider_request_id)?;
+        let resp = self
+            .http
+            .get(format!("{}/interactions/{id}", self.base_url))
+            .header("x-goog-api-key", self.key())
+            .send()
+            .await?;
+        let interaction: Value =
+            crate::http::read_json(check_response(resp, "gemini").await?).await?;
+        let model = interaction["model"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let Some((mime, video)) = omni_video(&interaction["steps"]) else {
+            let status = interaction["status"].as_str().unwrap_or_default();
+            return Ok(if interaction_ended(status) || status.is_empty() {
+                PollStatus::Failed(interaction_failure(&interaction))
+            } else {
+                PollStatus::InProgress
+            });
+        };
+        let part = match video {
+            OmniVideo::Data(data) => Part::Video {
+                url: format!("data:{mime};base64,{data}"),
+                mime: Some(mime),
+            },
+            OmniVideo::Uri(uri) => self.video(&uri).await?,
+        };
+        // Usage only as reported: the request's shape is not known here.
+        let usage = interaction["usage"]
+            .is_object()
+            .then(|| omni_usage(&interaction, None));
+        Ok(PollStatus::Completed(GenerationResponse {
+            model,
+            parts: vec![part],
+            usage,
+        }))
+    }
+
+    /// Cancel an interaction (`POST /interactions/{id}/cancel`).
+    async fn cancel(&self, handle: &JobHandle) -> KalpaResult<()> {
+        let id = interaction_id(&handle.provider_request_id)?;
+        let resp = self
+            .http
+            .post(format!("{}/interactions/{id}/cancel", self.base_url))
+            .header("x-goog-api-key", self.key())
+            .send()
+            .await?;
+        check_response(resp, "gemini cancel").await.map(|_| ())
     }
 }
 
@@ -971,7 +1264,7 @@ mod tests {
 
     async fn sync(provider: &GeminiProvider, request: &GenerationRequest) -> GenerationResponse {
         match provider.submit(request).await.unwrap() {
-            SubmitOutcome::Sync(response) => response,
+            SubmitOutcome::Sync(response) | SubmitOutcome::SyncWithId { response, .. } => response,
             SubmitOutcome::Async(_) => panic!("expected a synchronous reply"),
         }
     }
@@ -1016,7 +1309,125 @@ mod tests {
     }
 
     #[test]
-    fn sizes_become_the_nearest_ratio_and_only_a_larger_output_is_spelled_out() {
+    fn google_errors_are_read_by_status_then_code() {
+        let kind = |error: Value| google_failure(&error).kind;
+        // The status name wins over a numeric code.
+        assert_eq!(
+            kind(json!({"code": 2, "status": "PERMISSION_DENIED", "message": "x"})),
+            FailureKind::PermissionDenied
+        );
+        assert_eq!(kind(json!({"code": 7})), FailureKind::PermissionDenied);
+        assert_eq!(kind(json!({"code": 16})), FailureKind::Unauthenticated);
+        assert_eq!(kind(json!({"code": 5})), FailureKind::NotFound);
+        assert_eq!(kind(json!({"code": 12})), FailureKind::Unimplemented);
+        assert_eq!(kind(json!({"code": 9})), FailureKind::InvalidArgument);
+        // A code of 100 or more is an HTTP status.
+        assert_eq!(kind(json!({"code": 429})), FailureKind::ResourceExhausted);
+        assert_eq!(kind(json!({"code": 404})), FailureKind::NotFound);
+        assert_eq!(kind(json!({"code": 503})), FailureKind::Unavailable);
+        // Mentioning safety is not a safety refusal; being blocked is.
+        assert_eq!(
+            kind(json!({"code": 3, "message": "safety_settings is invalid"})),
+            FailureKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(json!({"code": 3, "message": "The prompt violates our usage guidelines"})),
+            FailureKind::ContentPolicy
+        );
+        // RetryInfo becomes retry_after.
+        let failure = google_failure(&json!({
+            "code": 8, "status": "RESOURCE_EXHAUSTED", "message": "quota",
+            "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "17.5s"}],
+        }));
+        assert_eq!(failure.kind, FailureKind::ResourceExhausted);
+        assert_eq!(failure.retry_after, Some(Duration::from_millis(17_500)));
+    }
+
+    #[test]
+    fn an_interaction_without_a_video_is_over_unless_it_is_still_running() {
+        let ended = |status: &str| {
+            omni_result(
+                "gemini",
+                "m",
+                &json!({"id": "v1_a", "status": status}),
+                true,
+            )
+            .unwrap_err()
+        };
+        for status in ["completed", "incomplete"] {
+            let error = ended(status);
+            assert!(error.accepted_job().is_none(), "{status}: {error:?}");
+            assert!(matches!(
+                error,
+                KalpaError::ProviderError { status: 502, .. }
+            ));
+        }
+        assert!(ended("cancelled").accepted_job().is_none());
+        // Still running: the job on the Gemini API, an unknown on Vertex.
+        let running = json!({"id": "v1_a", "status": "in_progress"});
+        let error = omni_result("gemini", "m", &running, true).unwrap_err();
+        assert_eq!(
+            error
+                .accepted_job()
+                .map(|j| j.handle.provider_request_id.as_str()),
+            Some("v1_a")
+        );
+        let error = omni_result("vertex", "m", &running, false).unwrap_err();
+        assert!(
+            matches!(error, KalpaError::SubmitOutcomeUnknown { .. }),
+            "{error:?}"
+        );
+        assert!(!error.is_safe_to_resubmit());
+    }
+
+    #[test]
+    fn merged_images_count_images_in_request_order() {
+        let reply = |data: &[&str]| {
+            Ok(GenerationResponse {
+                model: "m".into(),
+                parts: data
+                    .iter()
+                    .map(|d| Part::Image {
+                        url: None,
+                        b64_data: Some(d.to_string()),
+                        mime: None,
+                    })
+                    .collect(),
+                usage: None,
+            })
+        };
+        let error = merge_images(vec![
+            reply(&["a", "b"]),
+            Err(KalpaError::ProviderError {
+                status: 500,
+                message: "x".into(),
+            }),
+            reply(&["c"]),
+        ])
+        .unwrap_err();
+        let KalpaError::Partial {
+            response,
+            requested,
+            delivered,
+            ..
+        } = error
+        else {
+            panic!("expected Partial")
+        };
+        assert_eq!((requested, delivered), (3, 3));
+        let order: Vec<_> = response
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Image { b64_data, .. } => b64_data.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn sizes_become_their_ratio_and_only_a_larger_output_is_spelled_out() {
         let config = |params: Value| {
             generate_content_body(&image_request(params)).unwrap()["generationConfig"]
                 ["imageConfig"]
@@ -1039,6 +1450,31 @@ mod tests {
             json!({"aspectRatio": "21:9", "imageSize": "512"})
         );
         assert_eq!(config(json!({"size": "auto"})), Value::Null);
+        // OpenRouter's image_config is read.
+        assert_eq!(
+            config(json!({"image_config": {"aspect_ratio": "4:5", "image_size": "2K"}})),
+            json!({"aspectRatio": "4:5", "imageSize": "2K"})
+        );
+        // A size is a hint: the nearest ratio the model makes.
+        assert_eq!(
+            config(json!({"size": "1000x900"})),
+            json!({"aspectRatio": "1:1"})
+        );
+        // An explicit ratio no Gemini image model makes, or a size that is
+        // not one, is refused, not snapped.
+        for params in [json!({"aspect_ratio": "2.39:1"}), json!({"size": "large"})] {
+            assert!(
+                matches!(
+                    generate_content_body(&image_request(params.clone())),
+                    Err(KalpaError::UnsupportedParameter { .. })
+                ),
+                "{params}"
+            );
+        }
+        assert_eq!(
+            config(json!({"aspect_ratio": "2.39:1", "allow_nearest_aspect_ratio": true})),
+            json!({"aspectRatio": "21:9"})
+        );
         // An input image is sent inline, from base64 or a data: URL; any
         // other URL is refused.
         let mut request = image_request(json!({}));
@@ -1066,16 +1502,17 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        let blocked = parse(json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}));
+        let refusal = |body: Value| parse_generate_content("m", true, body).unwrap_err();
+        let blocked = refusal(json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}));
         assert!(
-            blocked.contains("(400)")
-                && blocked.contains("content_policy")
-                && blocked.contains("PROHIBITED_CONTENT"),
+            matches!(&blocked, KalpaError::ContentPolicy(m) if m.contains("PROHIBITED_CONTENT")),
             "{blocked}"
         );
-        let withheld = parse(json!({"candidates": [{"finishReason": "IMAGE_SAFETY"}]}));
+        assert_eq!(blocked.status(), Some(400));
+        assert!(blocked.to_string().starts_with("content_policy: "));
+        let withheld = refusal(json!({"candidates": [{"finishReason": "IMAGE_SAFETY"}]}));
         assert!(
-            withheld.contains("(400)") && withheld.contains("content_policy"),
+            matches!(withheld, KalpaError::ContentPolicy(_)),
             "{withheld}"
         );
         let none = parse(json!({"candidates": [
@@ -1298,8 +1735,20 @@ mod tests {
             veo_state(&json!({"name": "op"})),
             VeoState::Running
         ));
-        let failed = veo_state(&json!({"done": true, "error": {"message": "quota"}}));
-        assert!(matches!(failed, VeoState::Failed(m) if m == "quota"));
+        let failed = veo_state(&json!({"done": true, "error": {"code": 8, "message": "quota"}}));
+        assert!(
+            matches!(failed, VeoState::Failed(ref f) if f.message == "quota" && f.kind == FailureKind::ResourceExhausted)
+        );
+        let invalid = veo_state(
+            &json!({"done": true, "error": {"code": 3, "message": "bad durationSeconds in projects/123/locations/x"}}),
+        );
+        assert!(
+            matches!(invalid, VeoState::Failed(ref f) if f.kind == FailureKind::InvalidArgument && f.message == "bad durationSeconds in [resource]"),
+        );
+        let refused = veo_state(
+            &json!({"done": true, "error": {"code": 3, "message": "The prompt violates Vertex AI's usage guidelines."}}),
+        );
+        assert!(matches!(refused, VeoState::Failed(ref f) if f.kind == FailureKind::ContentPolicy));
         let vertex = veo_state(&json!({"done": true, "response": {"videos": [
             {"bytesBase64Encoded": "QUJD", "mimeType": "video/mp4"},
         ]}}));
@@ -1307,7 +1756,18 @@ mod tests {
         let filtered = veo_state(&json!({"done": true, "response": {
             "raiMediaFilteredCount": 1, "raiMediaFilteredReasons": ["violence"],
         }}));
-        assert!(matches!(filtered, VeoState::Failed(m) if m.starts_with("content_policy")));
+        let VeoState::Failed(filtered) = filtered else {
+            panic!("expected a failure")
+        };
+        assert_eq!(filtered.kind, FailureKind::ContentPolicy);
+        let error = filtered.into_error("vertex");
+        assert!(
+            matches!(&error, KalpaError::ContentPolicy(m) if m.contains("violence")),
+            "{error}"
+        );
+        assert!(error
+            .to_string()
+            .starts_with("content_policy: vertex: the video was withheld"));
         let request = GenerationRequest {
             model: "veo-3.1-generate-001".into(),
             parts: vec![
