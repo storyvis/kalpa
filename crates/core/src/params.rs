@@ -1,15 +1,22 @@
 //! Media parameters, read once and mapped to what a provider takes, or
-//! refused with [`KalpaError::UnsupportedParameter`]. Never dropped, never
-//! silently snapped to something else.
+//! refused with [`KalpaError::UnsupportedParameter`]. Never dropped.
 //!
 //! `params` are read by their OpenAI names (`size`, `n`, `seconds`), with
 //! the snake- and camel-case spellings of the rest (`aspect_ratio` /
 //! `aspectRatio`, `image_size` / `imageSize`, `negative_prompt`), and
 //! OpenRouter's `image_config.{aspect_ratio,image_size}`.
 //!
-//! A size or ratio maps to a provider's ratio when it *is* that ratio (to
-//! within 2%: `1792x1024` is 16:9). Anything else is refused, unless the
-//! request sets `allow_nearest_aspect_ratio: true`, which takes the nearest.
+//! Two kinds of shape are told apart:
+//!
+//! - An explicit `aspect_ratio` is a requirement. It maps to a provider's
+//!   ratio only when it *is* that ratio (to within 2%: `1.78:1` is 16:9);
+//!   anything else is refused, unless the request sets
+//!   `allow_nearest_aspect_ratio: true`, which takes the nearest. That flag
+//!   affects the ratio only.
+//! - An OpenAI-style `size` (`WxH`) is a hint, as OpenAI's own sizes are a
+//!   short fixed list. It becomes the nearest ratio the model makes and,
+//!   for video, the resolution at or above its short side. A size that is
+//!   not `WxH` (or `auto`) is refused.
 
 use serde_json::Value;
 
@@ -27,7 +34,7 @@ pub(crate) const IMAGEN_RATIOS: &[&str] = &["1:1", "3:4", "4:3", "9:16", "16:9"]
 /// The aspect ratios Veo and Omni videos come in.
 pub(crate) const VIDEO_RATIOS: &[&str] = &["16:9", "9:16"];
 
-/// How far (in log ratio, about 2%) a size may be from a ratio and still be it.
+/// How far (in log ratio, about 2%) a ratio may be from another and still be it.
 const RATIO_TOLERANCE: f64 = 0.02;
 
 /// A request parameter by any of its names, at the top level or in
@@ -55,8 +62,8 @@ pub(crate) fn str_param<'a>(
     }
 }
 
-/// Whether the caller lets a size or ratio become the nearest supported one.
-pub(crate) fn allow_nearest(params: Option<&Value>) -> bool {
+/// Whether the caller lets an explicit ratio become the nearest supported one.
+fn allow_nearest(params: Option<&Value>) -> bool {
     param(params, &["allow_nearest_aspect_ratio"]).and_then(Value::as_bool) == Some(true)
 }
 
@@ -68,21 +75,26 @@ pub(crate) fn dimensions(size: &str) -> Option<(u32, u32)> {
 }
 
 /// `"16:9"` or `"2.39:1"` as width / height.
-fn ratio_value(ratio: &str) -> Option<f64> {
+pub(crate) fn ratio_value(ratio: &str) -> Option<f64> {
     let (w, h) = ratio.split_once(':')?;
     let (w, h): (f64, f64) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| w / h)
 }
 
-/// The entry of `supported` that `want` is, or (when allowed) is nearest to.
-fn match_ratio(want: f64, supported: &[&'static str], nearest: bool) -> Option<&'static str> {
+/// Whether two ratios are the same, to within the tolerance.
+pub(crate) fn same_ratio(a: f64, b: f64) -> bool {
+    (a.ln() - b.ln()).abs() <= RATIO_TOLERANCE
+}
+
+/// The entry of `supported` nearest to `want`, and whether it is `want`.
+fn nearest_ratio(want: f64, supported: &[&'static str]) -> Option<(&'static str, bool)> {
     let distance =
         |name: &str| ratio_value(name).map_or(f64::INFINITY, |r| (r.ln() - want.ln()).abs());
     let best = supported
         .iter()
         .copied()
         .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-    (nearest || distance(best) <= RATIO_TOLERANCE).then_some(best)
+    Some((best, distance(best) <= RATIO_TOLERANCE))
 }
 
 /// The size a request asks for, as (width, height). `auto` (and no size) is
@@ -97,52 +109,60 @@ pub(crate) fn size(params: Option<&Value>) -> KalpaResult<Option<(u32, u32)>> {
     }
 }
 
-/// The aspect ratio a request asks for (`aspect_ratio`, else `size`), as one
-/// of `supported`, or refused.
+/// An explicit `aspect_ratio` (or `image_config.aspect_ratio`): its text and
+/// value. One that is not `W:H` is refused.
+pub(crate) fn explicit_ratio(params: Option<&Value>) -> KalpaResult<Option<(&str, f64)>> {
+    let Some(ratio) = str_param(params, &["aspect_ratio", "aspectRatio"])? else {
+        return Ok(None);
+    };
+    let value = ratio_value(ratio).ok_or_else(|| {
+        KalpaError::unsupported(
+            "aspect_ratio",
+            format!("`{ratio}` is not a ratio like 16:9"),
+            &[],
+        )
+    })?;
+    Ok(Some((ratio, value)))
+}
+
+/// The aspect ratio a request asks for, as one of `supported`: an explicit
+/// `aspect_ratio` exactly (else refused, or the nearest when allowed); a
+/// `size` as the nearest.
 pub(crate) fn aspect_ratio(
     params: Option<&Value>,
     supported: &[&'static str],
 ) -> KalpaResult<Option<&'static str>> {
-    let nearest = allow_nearest(params);
-    if let Some(ratio) = str_param(params, &["aspect_ratio", "aspectRatio"])? {
-        let want = ratio_value(ratio).ok_or_else(|| {
-            KalpaError::unsupported(
-                "aspect_ratio",
-                format!("`{ratio}` is not a ratio like 16:9"),
-                supported,
-            )
-        })?;
-        return match_ratio(want, supported, nearest).map(Some).ok_or_else(|| {
-            KalpaError::unsupported(
+    if let Some((ratio, want)) = explicit_ratio(params)? {
+        return match nearest_ratio(want, supported) {
+            Some((name, true)) => Ok(Some(name)),
+            Some((name, false)) if allow_nearest(params) => Ok(Some(name)),
+            _ => Err(KalpaError::unsupported(
                 "aspect_ratio",
                 format!("{ratio} is not an aspect ratio this model makes (set allow_nearest_aspect_ratio to take the nearest)"),
                 supported,
-            )
-        });
+            )),
+        };
     }
     let Some((w, h)) = size(params)? else {
         return Ok(None);
     };
-    match_ratio(w as f64 / h as f64, supported, nearest)
-        .map(Some)
-        .ok_or_else(|| {
-            KalpaError::unsupported(
-                "size",
-                format!("{w}x{h} is not an aspect ratio this model makes (set allow_nearest_aspect_ratio to take the nearest)"),
-                supported,
-            )
-        })
+    Ok(nearest_ratio(w as f64 / h as f64, supported).map(|(name, exact)| {
+        if !exact {
+            tracing::info!(size = %format!("{w}x{h}"), aspect_ratio = name, "size mapped to the nearest aspect ratio the model makes");
+        }
+        name
+    }))
 }
 
-/// A video resolution: `resolution` by name, else the short side of `size`,
-/// from `table` (name, short side in pixels). An unknown name or a size whose
-/// short side is not one of the table's is refused (nearest when allowed).
+/// A video resolution from `table` (name, short side in pixels, ascending):
+/// `resolution` by name (an unknown one is refused), else the first one at
+/// or above the short side of `size` (the largest when it is larger still).
 pub(crate) fn resolution(
     params: Option<&Value>,
     table: &[(&'static str, u32)],
 ) -> KalpaResult<Option<&'static str>> {
-    let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
     if let Some(named) = str_param(params, &["resolution"])? {
+        let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
         return table
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(named))
@@ -155,29 +175,24 @@ pub(crate) fn resolution(
         return Ok(None);
     };
     let short = w.min(h);
-    if let Some((name, _)) = table.iter().find(|(_, px)| *px == short) {
-        return Ok(Some(name));
-    }
-    if allow_nearest(params) {
-        return Ok(table
-            .iter()
-            .min_by_key(|(_, px)| px.abs_diff(short))
-            .map(|(n, _)| *n));
-    }
-    Err(KalpaError::unsupported(
-        "size",
-        format!("{w}x{h}: a short side of {short}px is not a resolution this model makes"),
-        &names,
-    ))
+    Ok(table
+        .iter()
+        .find(|(_, px)| *px >= short)
+        .or(table.last())
+        .map(|(n, _)| *n))
 }
 
-/// How many outputs a request asks for (`n`): 1 when absent, refused when
-/// zero, fractional, or above `max`.
+/// How many outputs a request asks for (`n`, a number or a numeric string):
+/// 1 when absent, refused when zero, fractional, or above `max`.
 pub(crate) fn count(params: Option<&Value>, max: u32) -> KalpaResult<u32> {
     let Some(n) = param(params, &["n"]) else {
         return Ok(1);
     };
-    match n.as_u64() {
+    let n = match n {
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        other => other.as_u64(),
+    };
+    match n {
         Some(0) => Err(KalpaError::unsupported("n", "must be at least 1", &[])),
         Some(n) if n <= u64::from(max) => Ok(n as u32),
         Some(n) => Err(KalpaError::unsupported(
@@ -226,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ratio_maps_only_when_it_is_that_ratio() {
+    fn an_explicit_ratio_must_be_made_and_a_size_is_a_hint() {
         let ratio = |p: Value| aspect_ratio(Some(&p), VIDEO_RATIOS);
         assert_eq!(
             ratio(json!({"aspect_ratio": "16:9"})).unwrap(),
@@ -237,20 +252,27 @@ mod tests {
             Some("16:9")
         );
         assert_eq!(ratio(json!({"size": "1280x720"})).unwrap(), Some("16:9"));
+        // OpenAI's Sora sizes.
+        assert_eq!(ratio(json!({"size": "1792x1024"})).unwrap(), Some("16:9"));
         assert_eq!(ratio(json!({"size": "1024x1792"})).unwrap(), Some("9:16"));
         assert_eq!(ratio(json!({"size": "auto"})).unwrap(), None);
         assert_eq!(ratio(json!({})).unwrap(), None);
-        // A cinema ratio is refused, naming the parameter and what is offered.
+        // A size is a hint: the nearest ratio is taken.
+        assert_eq!(ratio(json!({"size": "1000x700"})).unwrap(), Some("16:9"));
+        // An explicit cinema ratio is refused, naming the parameter and what is offered.
         let (param, supported) = unsupported(ratio(json!({"aspect_ratio": "2.39:1"})).unwrap_err());
         assert_eq!(param, "aspect_ratio");
         assert_eq!(supported, vec!["16:9", "9:16"]);
-        let (param, _) = unsupported(ratio(json!({"size": "1024x1024"})).unwrap_err());
-        assert_eq!(param, "size");
         // ...unless the caller allows the nearest.
         assert_eq!(
             ratio(json!({"aspect_ratio": "2.39:1", "allow_nearest_aspect_ratio": true})).unwrap(),
             Some("16:9")
         );
+        // gpt-image's 3:2 on Imagen: by size, the nearest; asked for, refused.
+        let imagen = |p: Value| aspect_ratio(Some(&p), IMAGEN_RATIOS);
+        assert_eq!(imagen(json!({"size": "1536x1024"})).unwrap(), Some("4:3"));
+        assert_eq!(imagen(json!({"size": "1024x1536"})).unwrap(), Some("3:4"));
+        assert!(imagen(json!({"aspect_ratio": "3:2"})).is_err());
         assert!(ratio(json!({"size": "large"})).is_err());
         assert!(ratio(json!({"aspect_ratio": "wide"})).is_err());
     }
@@ -269,12 +291,14 @@ mod tests {
     fn counts_and_seconds_are_refused_not_clamped() {
         assert_eq!(count(None, 4).unwrap(), 1);
         assert_eq!(count(Some(&json!({"n": 4})), 4).unwrap(), 4);
+        assert_eq!(count(Some(&json!({"n": "2"})), 4).unwrap(), 2);
         assert_eq!(
             unsupported(count(Some(&json!({"n": 5})), 4).unwrap_err()).0,
             "n"
         );
         assert!(count(Some(&json!({"n": 0})), 4).is_err());
         assert!(count(Some(&json!({"n": 1.5})), 4).is_err());
+        assert!(count(Some(&json!({"n": "two"})), 4).is_err());
         assert_eq!(seconds(Some(&json!({"seconds": "8"}))).unwrap(), Some(8));
         assert_eq!(seconds(Some(&json!({"seconds": "6s"}))).unwrap(), Some(6));
         assert_eq!(seconds(Some(&json!({"duration": 5}))).unwrap(), Some(5));
@@ -282,16 +306,15 @@ mod tests {
     }
 
     #[test]
-    fn a_resolution_is_named_or_an_exact_short_side() {
-        let table = [("720p", 720), ("1080p", 1080)];
+    fn a_resolution_is_named_or_the_one_at_or_above_the_short_side() {
+        let table = [("720p", 720), ("1080p", 1080), ("4k", 2160)];
         let res = |p: Value| resolution(Some(&p), &table);
         assert_eq!(res(json!({"resolution": "1080P"})).unwrap(), Some("1080p"));
         assert_eq!(res(json!({"size": "1080x1920"})).unwrap(), Some("1080p"));
+        // Sora's 1792x1024 (short side 1024) is 1080p, as before.
+        assert_eq!(res(json!({"size": "1792x1024"})).unwrap(), Some("1080p"));
+        assert_eq!(res(json!({"size": "640x480"})).unwrap(), Some("720p"));
+        assert_eq!(res(json!({"size": "5000x4000"})).unwrap(), Some("4k"));
         assert!(res(json!({"resolution": "8k"})).is_err());
-        assert!(res(json!({"size": "1000x1000"})).is_err());
-        assert_eq!(
-            res(json!({"size": "1000x1000", "allow_nearest_aspect_ratio": true})).unwrap(),
-            Some("1080p")
-        );
     }
 }

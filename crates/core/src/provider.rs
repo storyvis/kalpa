@@ -49,6 +49,10 @@ pub struct AcceptedJob {
     pub region: Option<String>,
     /// The provider's handle to the job.
     pub handle: JobHandle,
+    /// How many outputs (images) the request asked for, when more than one:
+    /// a result with fewer is [`KalpaError::Partial`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_outputs: Option<u32>,
 }
 
 /// Result of submitting a generation. A synchronous provider finishes inline;
@@ -86,8 +90,77 @@ pub enum FailureKind {
     Internal,
     /// The job was cancelled (Google code 1).
     Cancelled,
+    /// The credentials may not do this (Google code 7, HTTP 403): a
+    /// statement about the binding's account, not the request.
+    PermissionDenied,
+    /// The credentials were not accepted (Google code 16, HTTP 401).
+    Unauthenticated,
+    /// The model, operation or resource does not exist (Google code 5, 404).
+    NotFound,
+    /// The provider does not offer this (Google code 12, HTTP 501).
+    Unimplemented,
     /// Anything else.
     Unknown,
+}
+
+impl FailureKind {
+    /// The kind a Google canonical code (`google.rpc.Code`) means. A code of
+    /// 100 or more is read as an HTTP status (some APIs put one there).
+    pub fn from_google_code(code: i64) -> Self {
+        match code {
+            1 => Self::Cancelled,
+            // FAILED_PRECONDITION (9) is often about the binding (a model
+            // not served in a location), but the request as sent fails.
+            3 | 9 | 11 => Self::InvalidArgument,
+            4 => Self::DeadlineExceeded,
+            5 => Self::NotFound,
+            7 => Self::PermissionDenied,
+            8 => Self::ResourceExhausted,
+            12 => Self::Unimplemented,
+            13 => Self::Internal,
+            14 => Self::Unavailable,
+            16 => Self::Unauthenticated,
+            100.. => Self::from_http_status(code),
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The kind a Google canonical status name (`"RESOURCE_EXHAUSTED"`) means.
+    pub fn from_google_status(status: &str) -> Option<Self> {
+        let code = match status {
+            "CANCELLED" => 1,
+            "INVALID_ARGUMENT" => 3,
+            "DEADLINE_EXCEEDED" => 4,
+            "NOT_FOUND" => 5,
+            "PERMISSION_DENIED" => 7,
+            "RESOURCE_EXHAUSTED" => 8,
+            "FAILED_PRECONDITION" => 9,
+            "OUT_OF_RANGE" => 11,
+            "UNIMPLEMENTED" => 12,
+            "INTERNAL" => 13,
+            "UNAVAILABLE" => 14,
+            "UNAUTHENTICATED" => 16,
+            "UNKNOWN" | "ABORTED" | "ALREADY_EXISTS" | "DATA_LOSS" => 2,
+            _ => return None,
+        };
+        Some(Self::from_google_code(code))
+    }
+
+    /// The kind an HTTP status means.
+    pub fn from_http_status(status: i64) -> Self {
+        match status {
+            400 | 422 => Self::InvalidArgument,
+            401 => Self::Unauthenticated,
+            403 => Self::PermissionDenied,
+            404 => Self::NotFound,
+            408 | 504 => Self::DeadlineExceeded,
+            429 => Self::ResourceExhausted,
+            500 => Self::Internal,
+            501 => Self::Unimplemented,
+            503 => Self::Unavailable,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// A terminal job failure the provider reported: its kind and its message
@@ -110,18 +183,10 @@ impl JobFailure {
         }
     }
 
-    /// A failure from a Google canonical (`google.rpc.Code`) error code.
+    /// A failure from a Google canonical (`google.rpc.Code`) error code (or
+    /// an HTTP status, when 100 or more).
     pub fn from_google_code(code: i64, message: impl AsRef<str>) -> Self {
-        let kind = match code {
-            1 => FailureKind::Cancelled,
-            3 | 9 | 11 => FailureKind::InvalidArgument,
-            4 => FailureKind::DeadlineExceeded,
-            8 => FailureKind::ResourceExhausted,
-            13 => FailureKind::Internal,
-            14 => FailureKind::Unavailable,
-            _ => FailureKind::Unknown,
-        };
-        Self::new(kind, message)
+        Self::new(FailureKind::from_google_code(code), message)
     }
 
     /// The error a caller gets for this failure:
@@ -131,6 +196,10 @@ impl JobFailure {
     /// | `ContentPolicy` | [`KalpaError::ContentPolicy`] |
     /// | `InvalidArgument` | `ProviderError { status: 400 }` |
     /// | `ResourceExhausted` | [`KalpaError::RateLimited`] (with `retry_after`) |
+    /// | `Unauthenticated` | [`KalpaError::Auth`] |
+    /// | `PermissionDenied` | `ProviderError { status: 403 }` |
+    /// | `NotFound` | `ProviderError { status: 404 }` |
+    /// | `Unimplemented` | `ProviderError { status: 501 }` |
     /// | `Unavailable` | `ProviderError { status: 503 }` |
     /// | `DeadlineExceeded` | `ProviderError { status: 504 }` |
     /// | `Internal` | `ProviderError { status: 500 }` |
@@ -148,7 +217,11 @@ impl JobFailure {
                     retry_after: self.retry_after,
                 })
             }
+            FailureKind::Unauthenticated => return KalpaError::Auth(message),
             FailureKind::InvalidArgument => 400,
+            FailureKind::PermissionDenied => 403,
+            FailureKind::NotFound => 404,
+            FailureKind::Unimplemented => 501,
             FailureKind::Unavailable => 503,
             FailureKind::DeadlineExceeded => 504,
             FailureKind::Internal => 500,
@@ -178,21 +251,9 @@ impl std::fmt::Display for JobFailure {
     }
 }
 
-/// A provider message made safe to pass on: keys redacted (see
-/// [`crate::http::scrub`]) and resource paths (`projects/123/locations/…`,
-/// `gs://bucket/…`) replaced.
+/// A provider message made safe to pass on (see [`crate::http::scrub`]).
 fn scrub_failure(message: &str) -> String {
-    let words: Vec<&str> = message
-        .split_whitespace()
-        .map(|w| {
-            if w.contains("projects/") || w.contains("gs://") {
-                "[resource]"
-            } else {
-                w
-            }
-        })
-        .collect();
-    crate::http::scrub(&words.join(" "))
+    crate::http::scrub(message)
 }
 
 /// Status returned while polling an async generation.
@@ -221,6 +282,14 @@ pub trait GenerationProvider: Send + Sync {
 
     /// Poll an async generation for its current status.
     async fn poll(&self, handle: &JobHandle) -> KalpaResult<PollStatus>;
+
+    /// Check a request without sending it: refuse what this provider would
+    /// refuse at submit (an unsupported parameter, an unserved model), so a
+    /// caller is not queued for admission only to be refused. The default
+    /// accepts everything.
+    fn validate(&self, _request: &GenerationRequest) -> KalpaResult<()> {
+        Ok(())
+    }
 
     /// Ask the provider to stop an accepted job (best effort: a job already
     /// running may still finish, and be billed). A provider that cannot

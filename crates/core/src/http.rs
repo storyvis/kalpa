@@ -39,6 +39,10 @@ pub fn secret_header(value: &str) -> reqwest::header::HeaderValue {
     header
 }
 
+/// How a successful reply that could not be read (too large, not the
+/// expected JSON) begins: the provider answered 2xx, so it acted.
+pub const UNREADABLE_RESPONSE: &str = "Provider returned an invalid response";
+
 pub async fn read_bounded(response: reqwest::Response, cap: usize) -> KalpaResult<Vec<u8>> {
     kalpa_libgen::read_bounded(response, cap)
         .await
@@ -46,7 +50,7 @@ pub async fn read_bounded(response: reqwest::Response, cap: usize) -> KalpaResul
             kalpa_libgen::BodyError::Http(error) => error.into(),
             kalpa_libgen::BodyError::TooLarge(_) => KalpaError::ProviderError {
                 status: 502,
-                message: error.to_string(),
+                message: format!("{UNREADABLE_RESPONSE}: {error}"),
             },
         })
 }
@@ -55,7 +59,7 @@ pub async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Kalp
     let bytes = read_bounded(response, MAX_RESPONSE_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(|_| KalpaError::ProviderError {
         status: 502,
-        message: "Provider returned an invalid response".into(),
+        message: crate::http::UNREADABLE_RESPONSE.into(),
     })
 }
 
@@ -212,7 +216,9 @@ fn fal_detail(detail: &serde_json::Value) -> Option<String> {
 }
 
 /// A provider message made safe to pass on: words that look like a key or a
-/// bearer token are replaced, whitespace collapsed, the length capped.
+/// bearer token are replaced, and so are resource paths (`projects/…`,
+/// `gs://…`, which name the account), whitespace collapsed, the length
+/// capped.
 pub(crate) fn scrub(message: &str) -> String {
     let secret = |w: &str| {
         w.contains("sk-")
@@ -222,9 +228,18 @@ pub(crate) fn scrub(message: &str) -> String {
                 && w.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.*".contains(c)))
     };
+    let resource = |w: &str| w.contains("projects/") || w.contains("gs://");
     let joined = message
         .split_whitespace()
-        .map(|w| if secret(w) { "[redacted]" } else { w })
+        .map(|w| {
+            if secret(w) {
+                "[redacted]"
+            } else if resource(w) {
+                "[resource]"
+            } else {
+                w
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     match joined.char_indices().nth(MAX_MESSAGE_CHARS) {
@@ -297,6 +312,10 @@ mod tests {
         assert_eq!(
             scrub("token abcdefghijklmnopqrstuvwxyz0123456789 here"),
             "token [redacted] here"
+        );
+        assert_eq!(
+            scrub("Operation projects/123/locations/us-central1/x not found in gs://bucket/a"),
+            "Operation [resource] not found in [resource]"
         );
         assert_eq!(
             scrub(&"word ".repeat(200)).chars().count(),

@@ -162,7 +162,7 @@ async fn transient_poll_failures_do_not_resubmit_the_video() {
         .mount(&server)
         .await;
     let output = dispatcher(&server)
-        .generate_with(&video("veo", json!({"size": "1280x720"})), |_| {})
+        .generate_with(&video("veo", json!({"size": "1280x720"})), |_| async {})
         .await
         .unwrap();
     assert!(
@@ -200,23 +200,35 @@ async fn a_lost_poll_is_the_job_and_resuming_it_submits_nothing() {
         .with_priority(2)
         .mount(&server)
         .await;
-    let dispatcher = dispatcher(&server)
-        .with_poll_failure_budget(1)
-        .with_cancel_abandoned_jobs(false);
-    let mut stored = None;
+    // Cancelling abandoned jobs stays on: a job whose polls failed is not
+    // abandoned, it is handed back (no cancel is mounted; one would 404).
+    let dispatcher = dispatcher(&server).with_poll_failure_budget(1);
+    let stored = std::sync::Mutex::new(None);
     let error = dispatcher
         .generate_with(&video("veo", json!({})), |job| {
-            stored = Some(serde_json::to_string(job).unwrap())
+            let stored = &stored;
+            async move { *stored.lock().unwrap() = Some(serde_json::to_string(&job).unwrap()) }
         })
         .await
         .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            KalpaError::AfterAcceptance {
+                cancel_requested: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     let job = error.accepted_job().cloned().expect("the job, to resume");
     assert!(!error.is_safe_to_resubmit());
     assert_eq!(job.provider, "vertex");
     assert_eq!(job.provider_slug, VEO);
     assert_eq!(job.region.as_deref(), Some("us-central1"));
     assert_eq!(job.handle.provider_request_id, OPERATION);
-    let from_hook: AcceptedJob = serde_json::from_str(&stored.unwrap()).unwrap();
+    let from_hook: AcceptedJob =
+        serde_json::from_str(&stored.lock().unwrap().take().unwrap()).unwrap();
     assert_eq!(from_hook, job);
 
     let output = dispatcher.resume(&job).await.unwrap();
@@ -243,6 +255,7 @@ async fn cancelling_a_veo_job_asks_the_operations_api() {
             poll_url: None,
             response_url: None,
         },
+        expected_outputs: None,
     };
     dispatcher(&server).cancel(&job).await.unwrap();
 }
@@ -265,6 +278,7 @@ async fn a_cancel_vertex_refuses_is_an_error_not_a_pretend_success() {
             poll_url: None,
             response_url: None,
         },
+        expected_outputs: None,
     };
     let error = dispatcher(&server).cancel(&job).await.unwrap_err();
     assert!(error.to_string().contains("not supported"), "{error}");
@@ -276,7 +290,6 @@ async fn an_unsupported_video_ratio_is_refused_before_anything_is_sent() {
     let d = dispatcher(&server);
     for (model, params, param) in [
         ("veo", json!({"aspect_ratio": "2.39:1"}), "aspect_ratio"),
-        ("veo", json!({"size": "1024x1024"}), "size"),
         ("veo", json!({"resolution": "8k"}), "resolution"),
         ("omni", json!({"aspect_ratio": "2.39:1"}), "aspect_ratio"),
         ("omni", json!({"seconds": 20}), "seconds"),
@@ -405,7 +418,7 @@ async fn an_omni_video_reports_its_interaction_id() {
         .mount(&server)
         .await;
     let output = dispatcher(&server)
-        .generate_with(&video("omni", json!({})), |_| {
+        .generate_with(&video("omni", json!({})), |_| async {
             panic!("synchronous: nothing to hand over")
         })
         .await
@@ -432,6 +445,7 @@ async fn cancelling_an_interaction_posts_its_cancel() {
             poll_url: None,
             response_url: None,
         },
+        expected_outputs: None,
     };
     dispatcher(&server).cancel(&job).await.unwrap();
 }
@@ -592,4 +606,132 @@ async fn some_images_failing_is_reported_with_the_ones_made() {
         matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "n"),
         "{error:?}"
     );
+    // `n` as a numeric string is read.
+    let error = dispatcher(&server)
+        .generate(&image("nano", json!({"n": "11"})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "n"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn sora_sizes_become_the_nearest_ratio_and_the_resolution_at_or_above() {
+    for (size, ratio) in [("1792x1024", "16:9"), ("1024x1792", "9:16")] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(veo_path("predictLongRunning")))
+            .and(body_partial_json(json!({
+                "parameters": {"aspectRatio": ratio, "resolution": "1080p"},
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": OPERATION})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(veo_path("fetchPredictOperation")))
+            .respond_with(veo_done())
+            .mount(&server)
+            .await;
+        dispatcher(&server)
+            .generate(&video("veo", json!({"size": size})))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_veo_reply_that_cannot_be_used_is_an_unknown_outcome_not_a_refusal() {
+    for reply in [
+        // Vertex took it (200) but named no usable operation.
+        ResponseTemplate::new(200).set_body_json(json!({"name": "../../elsewhere"})),
+        // A 200 whose body cannot be read.
+        ResponseTemplate::new(200).set_body_string("{not json"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path(veo_path("predictLongRunning")))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = dispatcher(&server)
+            .generate(&video("veo", json!({})))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::SubmitOutcomeUnknown { provider, provider_slug, .. }
+                if provider == "vertex" && provider_slug == VEO),
+            "{error:?}"
+        );
+        assert!(!error.is_safe_to_resubmit());
+        assert!(error.accepted_job().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_veo_job_is_polled_in_the_location_its_operation_names() {
+    let server = MockServer::start().await;
+    let operation = OPERATION.replace("us-central1", "europe-west4");
+    Mock::given(path(format!(
+        "/v1/projects/{PROJECT}/locations/europe-west4/publishers/google/models/{VEO}:fetchPredictOperation"
+    )))
+    .respond_with(veo_done())
+    .expect(1)
+    .mount(&server)
+    .await;
+    let job = AcceptedJob {
+        provider: "vertex".into(),
+        provider_slug: VEO.into(),
+        region: Some("europe-west4".into()),
+        handle: kalpa_core::JobHandle {
+            provider_request_id: operation,
+            poll_url: None,
+            response_url: None,
+        },
+        expected_outputs: None,
+    };
+    dispatcher(&server).resume(&job).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_omni_interaction_that_ends_without_a_video_is_a_failure_not_the_job() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "v1_abc", "status": "completed", "steps": []})),
+        )
+        .mount(&server)
+        .await;
+    let error = dispatcher(&server)
+        .generate(&video("omni", json!({})))
+        .await
+        .unwrap_err();
+    assert!(error.accepted_job().is_none(), "{error:?}");
+    assert!(
+        matches!(&error, KalpaError::ProviderError { status: 502, message } if message.contains("without a video")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn sora_sizes_reach_omni_as_its_nearest_ratio() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "v1_abc", "status": "completed",
+            "steps": [{"type": "model_output", "content": [
+                {"type": "video", "mime_type": "video/mp4", "data": "bXA0IQ=="},
+            ]}],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    dispatcher(&server)
+        .generate(&video("omni", json!({"size": "1792x1024"})))
+        .await
+        .unwrap();
 }

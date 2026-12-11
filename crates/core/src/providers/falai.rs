@@ -250,22 +250,18 @@ fn fal_request(request: &GenerationRequest) -> KalpaResult<(String, serde_json::
         if let Some(seconds) = params::seconds(params)? {
             set("duration", (seconds as i64).into());
         }
-        let ratio = match str_param(params, &["aspect_ratio", "aspectRatio"])? {
-            Some(raw) => {
-                check_ratio(raw)?;
-                Some(raw.to_string())
-            }
+        // An explicit ratio is sent as asked (the endpoint validates it); a
+        // size becomes the nearest common video ratio.
+        let ratio = match params::explicit_ratio(params)? {
+            Some((raw, _)) => Some(raw.to_string()),
             None => params::aspect_ratio(params, FAL_VIDEO_RATIOS)?.map(String::from),
         };
         if let Some(ratio) = ratio {
             set("aspect_ratio", ratio.into());
         }
+        // Only an explicit resolution: many fal video models take none, and
+        // one derived from a size would be refused by them.
         if let Some(res) = str_param(params, &["resolution"])? {
-            set("resolution", res.into());
-        } else if let Some(res) = params::resolution(
-            params,
-            &[("480p", 480), ("580p", 580), ("720p", 720), ("1080p", 1080)],
-        )? {
             set("resolution", res.into());
         }
         if let Some(negative) = str_param(params, &["negative_prompt", "negativePrompt"])? {
@@ -286,48 +282,49 @@ fn fal_request(request: &GenerationRequest) -> KalpaResult<(String, serde_json::
                 ))
             }
         }
-        match str_param(params, &["size"])? {
-            Some(size) if !size.eq_ignore_ascii_case("auto") => {
-                set("image_size", fal_image_size(size))
-            }
-            _ => {
-                if let Some(raw) = str_param(params, &["aspect_ratio", "aspectRatio"])? {
-                    check_ratio(raw)?;
-                    let exact: Vec<&'static str> =
-                        FAL_SIZE_PRESETS.iter().map(|(r, _)| *r).collect();
-                    if let Ok(Some(ratio)) = params::aspect_ratio(params, &exact) {
-                        let preset = FAL_SIZE_PRESETS
+        let explicit = params::explicit_ratio(params)?;
+        let size = str_param(params, &["size"])?.filter(|s| !s.eq_ignore_ascii_case("auto"));
+        match (size, explicit) {
+            (Some(size), explicit) => {
+                // Both may be sent, but they must agree.
+                let size_ratio = params::dimensions(size)
+                    .map(|(w, h)| w as f64 / h as f64)
+                    .or_else(|| {
+                        FAL_SIZE_PRESETS
                             .iter()
-                            .find(|(r, _)| *r == ratio)
-                            .map(|(_, p)| *p);
-                        if let Some(preset) = preset {
-                            set("image_size", preset.into());
-                        }
+                            .find(|(_, p)| *p == size)
+                            .and_then(|(r, _)| params::ratio_value(r))
+                    });
+                if let (Some((raw, want)), Some(have)) = (explicit, size_ratio) {
+                    if !params::same_ratio(want, have) {
+                        return Err(KalpaError::unsupported(
+                            "aspect_ratio",
+                            format!("{raw} disagrees with size {size}; send one, or both alike"),
+                            &[],
+                        ));
                     }
-                    set("aspect_ratio", raw.into());
+                }
+                set("image_size", fal_image_size(size));
+            }
+            (None, Some((_, want))) => {
+                // The matching preset, for models that read `image_size`.
+                let preset = FAL_SIZE_PRESETS.iter().find(|(r, _)| {
+                    params::ratio_value(r).is_some_and(|have| params::same_ratio(want, have))
+                });
+                if let Some((_, preset)) = preset {
+                    set("image_size", (*preset).into());
                 }
             }
+            (None, None) => {}
+        }
+        if let Some((raw, _)) = explicit {
+            set("aspect_ratio", raw.into());
         }
         if let Some(negative) = str_param(params, &["negative_prompt", "negativePrompt"])? {
             set("negative_prompt", negative.into());
         }
     }
     Ok((model_id, body))
-}
-
-/// A ratio string fal can be sent: `W:H`.
-fn check_ratio(raw: &str) -> KalpaResult<()> {
-    let ok = raw
-        .split_once(':')
-        .and_then(|(w, h)| Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?)))
-        .is_some_and(|(w, h)| w > 0.0 && h > 0.0);
-    ok.then_some(()).ok_or_else(|| {
-        KalpaError::unsupported(
-            "aspect_ratio",
-            format!("`{raw}` is not a ratio like 16:9"),
-            &[],
-        )
-    })
 }
 
 #[derive(Debug, Serialize)]
@@ -906,6 +903,10 @@ impl GenerationProvider for FalAIProvider {
         }))
     }
 
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
+        fal_request(request).map(|_| ())
+    }
+
     async fn cancel(&self, handle: &JobHandle) -> KalpaResult<()> {
         let response_url = handle
             .response_url
@@ -931,8 +932,10 @@ impl GenerationProvider for FalAIProvider {
                 position: queue_position,
             }),
             FalQueueStatus::InProgress { .. } => Ok(PollStatus::InProgress),
+            // A failed job with no status code: unknown (another binding may
+            // run it) unless its wording says the input or content was refused.
             FalQueueStatus::Failed { error, .. } => {
-                Ok(PollStatus::Failed(fal_failure(422, &error)))
+                Ok(PollStatus::Failed(fal_failure(None, &error)))
             }
             FalQueueStatus::Completed { .. } => {
                 let response_url =
@@ -943,16 +946,19 @@ impl GenerationProvider for FalAIProvider {
                             status: 500,
                             message: "fal job handle missing response_url".into(),
                         })?;
-                // The job ran; a refusal of its result (a 4xx such as 422 for
-                // invalid input or a content check) is how it failed, and is
-                // final. A 5xx or a dropped connection is the dispatcher's to
-                // retry: fetching a result is safe to repeat.
+                // The job ran. A 400/422 on its result (invalid input, a
+                // content check) is how it failed, and is final. Anything
+                // else (401/403/404, a 5xx, a dropped connection) is a
+                // finished, billed job whose result was not delivered: an
+                // error, which the dispatcher retries or reports as
+                // AfterAcceptance, to fetch again later.
                 let result_json = match self.queue_result_by_url(response_url).await {
                     Ok(json) => json,
-                    Err(KalpaError::ProviderError { status, message })
-                        if (400..500).contains(&status) && status != 429 =>
-                    {
-                        return Ok(PollStatus::Failed(fal_failure(status, &message)));
+                    Err(KalpaError::ProviderError {
+                        status: status @ (400 | 422),
+                        message,
+                    }) => {
+                        return Ok(PollStatus::Failed(fal_failure(Some(status), &message)));
                     }
                     Err(error) => return Err(error),
                 };
@@ -993,15 +999,27 @@ impl GenerationProvider for FalAIProvider {
 }
 
 /// A fal job failure, classified from its status and wording.
-fn fal_failure(status: u16, message: &str) -> crate::provider::JobFailure {
+fn fal_failure(status: Option<u16>, message: &str) -> crate::provider::JobFailure {
     use crate::provider::{FailureKind, JobFailure};
     let lower = message.to_ascii_lowercase();
-    let kind = if ["content_policy", "content policy", "nsfw", "safety"]
-        .iter()
-        .any(|w| lower.contains(w))
-    {
+    let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    let kind = if says(&[
+        "content_policy",
+        "content policy",
+        "nsfw",
+        "safety checker",
+        "unsafe content",
+    ]) {
         FailureKind::ContentPolicy
-    } else if matches!(status, 400 | 422) {
+    } else if matches!(status, Some(400 | 422))
+        || says(&[
+            "invalid",
+            "validation",
+            "must be",
+            "not a valid",
+            "unprocessable",
+        ])
+    {
         FailureKind::InvalidArgument
     } else {
         FailureKind::Unknown
@@ -1150,6 +1168,24 @@ mod security_tests {
         ))
         .unwrap();
         assert_eq!(body["image_size"], "portrait_16_9");
+        // A size and a ratio are both sent when they agree, refused when not.
+        let (_, body) = fal_request(&with(
+            "fal-ai/flux/dev",
+            json!({"size": "1024x576", "aspect_ratio": "16:9", "n": "2"}),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(body["image_size"], json!({"width": 1024, "height": 576}));
+        assert_eq!(body["aspect_ratio"], "16:9");
+        assert_eq!(body["num_images"], 2);
+        assert_eq!(
+            refused_param(fal_request(&with(
+                "fal-ai/flux/dev",
+                json!({"size": "1024x1024", "aspect_ratio": "16:9"}),
+                0
+            ))),
+            "aspect_ratio"
+        );
         // A multi-image model gets every reference image.
         let (_, body) = fal_request(&with("fal-ai/nano-banana/edit", json!({}), 3)).unwrap();
         assert_eq!(
@@ -1197,10 +1233,18 @@ mod security_tests {
         ))
         .unwrap();
         assert_eq!(model, "fal-ai/kling-video/v2.1/master/text-to-video");
+        // No resolution is derived from a size: many fal models take none.
         assert_eq!(
             body,
-            json!({"prompt": "go", "duration": 5, "aspect_ratio": "16:9", "resolution": "720p", "negative_prompt": "blur"})
+            json!({"prompt": "go", "duration": 5, "aspect_ratio": "16:9", "negative_prompt": "blur"})
         );
+        let (_, body) = fal_request(&with(
+            "fal-ai/kling-video/v2.1/master/text-to-video",
+            json!({"resolution": "1080p"}),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(body["resolution"], "1080p");
         let (model, body) = fal_request(&with(
             "fal-ai/kling-video/v2.1/master/text-to-video",
             json!({"duration": 10, "aspect_ratio": "9:16"}),
@@ -1211,14 +1255,24 @@ mod security_tests {
         assert_eq!(body["duration"], 10);
         assert_eq!(body["aspect_ratio"], "9:16");
         assert_eq!(body["image_url"], "https://example.com/0.png");
-        // A size whose ratio is not one a video comes in is refused.
+        // A size is a hint: square stays square, any other the nearest.
+        for (size, ratio) in [
+            ("1024x1024", "1:1"),
+            ("1000x700", "4:3"),
+            ("1792x1024", "16:9"),
+        ] {
+            let (_, body) =
+                fal_request(&with("fal-ai/minimax/video-01", json!({"size": size}), 0)).unwrap();
+            assert_eq!(body["aspect_ratio"], ratio, "{size}");
+            assert!(body.get("resolution").is_none());
+        }
         assert_eq!(
             refused_param(fal_request(&with(
                 "fal-ai/minimax/video-01",
-                json!({"size": "1000x700"}),
+                json!({"aspect_ratio": "wide"}),
                 0
             ))),
-            "size"
+            "aspect_ratio"
         );
         assert_eq!(
             refused_param(fal_request(&with("fal-ai/minimax/video-01", json!({}), 2))),
@@ -1230,11 +1284,21 @@ mod security_tests {
     fn a_refused_result_is_a_classified_failure() {
         use crate::provider::FailureKind;
         assert_eq!(
-            fal_failure(422, "prompt: content_policy_violation").kind,
+            fal_failure(Some(422), "prompt: content_policy_violation").kind,
             FailureKind::ContentPolicy
         );
         assert_eq!(
-            fal_failure(422, "image_size: bad").kind,
+            fal_failure(Some(422), "image_size: bad").kind,
+            FailureKind::InvalidArgument
+        );
+        // A FAILED status with no code: unknown, so another binding may run
+        // it, unless the wording says the input was refused.
+        assert_eq!(
+            fal_failure(None, "worker crashed").kind,
+            FailureKind::Unknown
+        );
+        assert_eq!(
+            fal_failure(None, "num_images must be at most 4").kind,
             FailureKind::InvalidArgument
         );
     }

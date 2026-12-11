@@ -61,10 +61,13 @@ pub enum KalpaError {
     /// **Do not resubmit**: that starts (and bills) a second generation.
     /// Resume with [`crate::Dispatcher::resume`] or stop it with
     /// [`crate::Dispatcher::cancel`], using `job`.
+    ///
+    /// The text names the job by the last segment of its id only, never a
+    /// project path; the full handle is in `job`.
     #[error(
         "{} accepted job {} but its result was not delivered (do not resubmit; resume or cancel it): {source}",
         job.provider,
-        job.handle.provider_request_id
+        short_id(&job.handle.provider_request_id)
     )]
     AfterAcceptance {
         /// Everything needed to resume or cancel the job; serializable.
@@ -72,6 +75,22 @@ pub enum KalpaError {
         /// Whether kalpa already asked the provider to cancel the job.
         cancel_requested: bool,
         /// What went wrong after acceptance.
+        source: Box<KalpaError>,
+    },
+
+    /// The request reached the provider, but whether the provider accepted
+    /// (started, and may bill) the work is unknown, and there is no handle
+    /// to find out: the deadline passed while the submit was in flight, the
+    /// connection failed after the request was sent, or a successful reply
+    /// could not be read. Or the work was accepted but cannot be resumed
+    /// (an Omni interaction on Vertex still running).
+    ///
+    /// **Do not resubmit blindly**: if the first one ran, a second one is
+    /// billed too.
+    #[error("{provider} may have accepted the request for {provider_slug}; its outcome is unknown (do not resubmit blindly): {source}")]
+    SubmitOutcomeUnknown {
+        provider: String,
+        provider_slug: String,
         source: Box<KalpaError>,
     },
 
@@ -142,16 +161,36 @@ impl KalpaError {
     }
 
     /// Whether sending the same request again cannot start a *second*
-    /// generation of work that already ran.
+    /// generation of work that already ran, or may have.
     ///
     /// False for [`KalpaError::AfterAcceptance`] (the job was accepted:
-    /// resume or cancel it) and [`KalpaError::Partial`] (some outputs were
-    /// made and billed). This says nothing about whether a retry would
-    /// succeed: a content-policy refusal is "safe" and pointless. A transport
-    /// error *during* submit is ambiguous (the request may have arrived), see
-    /// [`crate::retry::is_rate_limit_rejection`].
+    /// resume or cancel it), [`KalpaError::Partial`] (some outputs were made
+    /// and billed), [`KalpaError::SubmitOutcomeUnknown`], and a transport
+    /// error other than a failure to connect (the request may have arrived).
+    /// This says nothing about whether a retry would succeed: a
+    /// content-policy refusal is "safe" and pointless.
     pub fn is_safe_to_resubmit(&self) -> bool {
-        !matches!(self, Self::AfterAcceptance { .. } | Self::Partial { .. })
+        match self {
+            Self::AfterAcceptance { .. }
+            | Self::Partial { .. }
+            | Self::SubmitOutcomeUnknown { .. } => false,
+            Self::Http(error) => error.is_connect(),
+            _ => true,
+        }
+    }
+
+    /// Whether this error came after the request may have been taken up by
+    /// the provider: a transport failure once connected, or a successful
+    /// reply that could not be read.
+    pub(crate) fn may_have_been_accepted(&self) -> bool {
+        match self {
+            Self::Http(error) => !error.is_connect(),
+            Self::ProviderError {
+                status: 502,
+                message,
+            } => message.starts_with(crate::http::UNREADABLE_RESPONSE),
+            _ => false,
+        }
     }
 
     /// The accepted job this error is about, when the provider had accepted
@@ -173,8 +212,23 @@ impl KalpaError {
             Self::ContentPolicy(_) | Self::UnsupportedParameter { .. } => Some(400),
             Self::RateLimited(_) | Self::AdmissionTimeout { .. } => Some(429),
             Self::Auth(_) => Some(401),
-            Self::AfterAcceptance { source, .. } => source.status(),
+            Self::AfterAcceptance { source, .. } | Self::SubmitOutcomeUnknown { source, .. } => {
+                source.status()
+            }
             _ => None,
+        }
+    }
+
+    /// A [`KalpaError::SubmitOutcomeUnknown`].
+    pub fn submit_outcome_unknown(
+        provider: impl Into<String>,
+        provider_slug: impl Into<String>,
+        source: KalpaError,
+    ) -> Self {
+        Self::SubmitOutcomeUnknown {
+            provider: provider.into(),
+            provider_slug: provider_slug.into(),
+            source: Box::new(source),
         }
     }
 
@@ -199,6 +253,12 @@ impl KalpaError {
             supported: supported.iter().map(|s| s.to_string()).collect(),
         }
     }
+}
+
+/// The last segment of a job id (`…/operations/abc` is `abc`): enough to
+/// name it in a message without a project path.
+fn short_id(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// A convenience Result type for kalpa operations.

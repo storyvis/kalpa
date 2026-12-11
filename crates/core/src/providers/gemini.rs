@@ -262,7 +262,7 @@ pub(crate) fn parse_generate_content(
     let parsed: GenerateContentResponse =
         serde_json::from_value(body).map_err(|_| KalpaError::ProviderError {
             status: 502,
-            message: "Provider returned an invalid response".into(),
+            message: crate::http::UNREADABLE_RESPONSE.into(),
         })?;
     let usage = parsed.usage_metadata.map(|u| {
         let completion = u.candidates_token_count + u.thoughts_token_count;
@@ -372,21 +372,17 @@ pub(crate) fn image_count(request: &GenerationRequest) -> KalpaResult<usize> {
     params::count(request.params.as_ref(), MAX_IMAGES).map(|n| n as usize)
 }
 
-/// `n` single-image replies as one: every image, the usage summed. When some
-/// calls failed and others succeeded, the answer is [`KalpaError::Partial`]
-/// carrying the images that were made (they are billed); with none, the
-/// first failure is the answer.
+/// `n` single-image replies, in request order, as one: every image, the
+/// usage summed. When fewer images came back than calls were made (some
+/// failed), the answer is [`KalpaError::Partial`] carrying the images that
+/// were made (they are billed); with none, the first failure is the answer.
 pub(crate) fn merge_images(
     results: Vec<KalpaResult<GenerationResponse>>,
 ) -> KalpaResult<GenerationResponse> {
     let requested = results.len() as u32;
-    let mut delivered = 0u32;
     let mut merged: Option<GenerationResponse> = None;
     let mut first_error = None;
     for result in results {
-        if result.is_ok() {
-            delivered += 1;
-        }
         match (result, &mut merged) {
             (Ok(response), None) => merged = Some(response),
             (Ok(response), Some(all)) => {
@@ -409,6 +405,12 @@ pub(crate) fn merge_images(
             }
         }
     }
+    let delivered = merged.as_ref().map_or(0, |r| {
+        r.parts
+            .iter()
+            .filter(|p| matches!(p, Part::Image { .. }))
+            .count() as u32
+    });
     match (merged, first_error) {
         (Some(response), None) => Ok(response),
         (Some(response), Some(error)) => Err(KalpaError::Partial {
@@ -521,40 +523,60 @@ pub(crate) fn veo_body(request: &GenerationRequest) -> KalpaResult<Value> {
     Ok(body)
 }
 
-/// A Google error object (`{"code": 3, "message": …}`, or a string `code` /
-/// `status` such as `"RESOURCE_EXHAUSTED"`) as a classified failure. A
-/// message about safety or usage guidelines is a content-policy refusal,
-/// whatever its code.
+/// What a refusal by a safety system says: Google's "violates … usage
+/// guidelines" / Responsible AI wording, and the filters' own names. A
+/// message that only *mentions* safety (`safety_settings is invalid`) is not
+/// one.
+const SAFETY_REFUSALS: &[&str] = &[
+    "usage guidelines",
+    "responsible ai",
+    "blocked by safety",
+    "blocked for safety",
+    "safety filter",
+    "safety system",
+    "content policy",
+    "content_policy",
+    "prohibited content",
+    "raimediafiltered",
+];
+
+/// Whether a provider message is a safety refusal (see [`SAFETY_REFUSALS`]).
+pub(crate) fn is_safety_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    SAFETY_REFUSALS.iter().any(|w| lower.contains(w))
+}
+
+/// A Google error object as a classified failure. The canonical `status`
+/// name (`"RESOURCE_EXHAUSTED"`) is preferred to the numeric `code`; a code
+/// of 100 or more is an HTTP status. `google.rpc.RetryInfo.retryDelay` in
+/// `details` becomes `retry_after`. A safety refusal is a content-policy
+/// failure, whatever its code.
 pub(crate) fn google_failure(error: &Value) -> JobFailure {
     let message = error["message"].as_str().unwrap_or("the job failed");
-    let lower = message.to_ascii_lowercase();
-    if [
-        "safety",
-        "usage guidelines",
-        "responsible ai",
-        "content policy",
-        "prohibited",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
-    {
-        return JobFailure::new(FailureKind::ContentPolicy, message);
-    }
-    let named = |name: &str| match name {
-        "CANCELLED" => Some(1),
-        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => Some(3),
-        "DEADLINE_EXCEEDED" => Some(4),
-        "RESOURCE_EXHAUSTED" => Some(8),
-        "INTERNAL" => Some(13),
-        "UNAVAILABLE" => Some(14),
-        _ => None,
+    let kind = if is_safety_refusal(message) {
+        FailureKind::ContentPolicy
+    } else {
+        error["status"]
+            .as_str()
+            .and_then(FailureKind::from_google_status)
+            .or_else(|| {
+                error["code"]
+                    .as_str()
+                    .and_then(FailureKind::from_google_status)
+            })
+            .or_else(|| error["code"].as_i64().map(FailureKind::from_google_code))
+            .unwrap_or(FailureKind::Unknown)
     };
-    let code = error["code"]
-        .as_i64()
-        .or_else(|| error["code"].as_str().and_then(named))
-        .or_else(|| error["status"].as_str().and_then(named))
-        .unwrap_or(2);
-    JobFailure::from_google_code(code, message)
+    let mut failure = JobFailure::new(kind, message);
+    failure.retry_after = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d["retryDelay"].as_str())
+        .and_then(|d| d.trim().strip_suffix('s'))
+        .and_then(|d| d.parse::<f64>().ok())
+        .and_then(|d| std::time::Duration::try_from_secs_f64(d).ok());
+    failure
 }
 
 /// What a polled Veo operation says.
@@ -706,28 +728,37 @@ pub(crate) fn omni_body(
     Ok(json!({"model": model, "input": input, "response_format": format}))
 }
 
-/// The video of a finished interaction, or why there is none: a failed or
-/// cancelled interaction is its classified failure (the job is over); one
-/// that ended without a video after it was accepted is
-/// [`KalpaError::AfterAcceptance`] when it has an id (it may be billed).
+/// Whether an interaction has ended (with or without a video).
+fn interaction_ended(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "incomplete")
+}
+
+/// The video of an interaction, or why there is none:
+///
+/// - ended without one (`failed`, `cancelled`, or `completed`/`incomplete`
+///   with no video): its classified failure; the job is over.
+/// - still running (`in_progress`, …): [`KalpaError::AfterAcceptance`] with
+///   its id when `resumable` (the Gemini API can be asked again), else
+///   [`KalpaError::SubmitOutcomeUnknown`] (Vertex offers no way back to it).
 pub(crate) fn omni_result(
     provider: &str,
     model: &str,
     interaction: &Value,
+    resumable: bool,
 ) -> KalpaResult<(String, OmniVideo)> {
     if let Some(video) = omni_video(&interaction["steps"]) {
         return Ok(video);
     }
     let status = interaction["status"].as_str().unwrap_or("no status");
-    if matches!(status, "failed" | "cancelled") {
+    if interaction_ended(status) || status == "no status" {
         return Err(interaction_failure(interaction).into_error(provider));
     }
-    let missing = KalpaError::ProviderError {
+    let running = KalpaError::ProviderError {
         status: 502,
-        message: format!("{provider} returned no video ({status})"),
+        message: format!("{provider}: the interaction is still {status}, with no video yet"),
     };
     match interaction["id"].as_str() {
-        Some(id) => Err(KalpaError::after_acceptance(
+        Some(id) if resumable => Err(KalpaError::after_acceptance(
             AcceptedJob {
                 provider: provider.into(),
                 provider_slug: model.into(),
@@ -737,17 +768,25 @@ pub(crate) fn omni_result(
                     poll_url: None,
                     response_url: None,
                 },
+                expected_outputs: None,
             },
-            missing,
+            running,
         )),
-        None => Err(missing),
+        _ => Err(KalpaError::submit_outcome_unknown(provider, model, running)),
     }
 }
 
-/// Why a failed or cancelled interaction ended.
+/// Why an ended interaction has no video.
 fn interaction_failure(interaction: &Value) -> JobFailure {
+    let status = interaction["status"].as_str().unwrap_or("no status");
+    if !interaction["error"].is_object() && !matches!(status, "failed" | "cancelled") {
+        return JobFailure::new(
+            FailureKind::Unknown,
+            format!("the interaction ended without a video ({status})"),
+        );
+    }
     let mut failure = google_failure(&interaction["error"]);
-    if interaction["status"] == "cancelled" && failure.kind == FailureKind::Unknown {
+    if status == "cancelled" && failure.kind == FailureKind::Unknown {
         failure.kind = FailureKind::Cancelled;
     }
     failure
@@ -787,6 +826,7 @@ pub(crate) fn omni_video(value: &Value) -> Option<(String, OmniVideo)> {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum OmniVideo {
     Data(String),
     Uri(String),
@@ -952,24 +992,7 @@ impl GenerationProvider for GeminiProvider {
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let model = request.model.split().1;
-        // Neither is served here any more: refused, so the caller can move
-        // to a binding that serves it (Vertex), not sent somewhere wrong.
-        if is_veo(model) {
-            return Err(KalpaError::ProviderError {
-                status: 404,
-                message: format!(
-                    "gemini: {model} is not served by the Gemini API (Veo was shut down there); use a gemini-omni model, or Veo on Vertex"
-                ),
-            });
-        }
-        if model.starts_with("imagen") {
-            return Err(KalpaError::ProviderError {
-                status: 404,
-                message: format!(
-                    "gemini: {model} is not served by the Gemini API (Imagen was shut down there); use a Gemini image model, or Imagen on Vertex"
-                ),
-            });
-        }
+        self.validate(request)?;
         if wants_video(model, request) {
             let resp = self
                 .http
@@ -981,7 +1004,7 @@ impl GenerationProvider for GeminiProvider {
             let resp = check_response(resp, "gemini").await?;
             let interaction: Value = crate::http::read_json(resp).await?;
             let id = interaction["id"].as_str().map(str::to_string);
-            let part = match omni_result("gemini", model, &interaction)? {
+            let part = match omni_result("gemini", model, &interaction, true)? {
                 (mime, OmniVideo::Data(data)) => Part::Video {
                     url: format!("data:{mime};base64,{data}"),
                     mime: Some(mime),
@@ -1002,6 +1025,7 @@ impl GenerationProvider for GeminiProvider {
                                     poll_url: None,
                                     response_url: Some(uri),
                                 },
+                                expected_outputs: None,
                             },
                             KalpaError::ProviderError {
                                 status: 502,
@@ -1043,17 +1067,57 @@ impl GenerationProvider for GeminiProvider {
             // One image per call: the calls run together, and stop with
             // this future (a dropped set aborts its tasks).
             let mut set = tokio::task::JoinSet::new();
-            for _ in 0..calls {
+            for index in 0..calls {
                 let (this, model, body) = (self.clone(), model.to_string(), body.clone());
-                set.spawn(async move { this.generate(&model, wants_image, &body).await });
+                set.spawn(async move { (index, this.generate(&model, wants_image, &body).await) });
             }
             let mut results = Vec::with_capacity(calls);
             while let Some(joined) = set.join_next().await {
-                results.push(joined.unwrap_or_else(|e| Err(KalpaError::Other(e.to_string()))));
+                results.push(
+                    joined.unwrap_or_else(|e| (usize::MAX, Err(KalpaError::Other(e.to_string())))),
+                );
             }
-            merge_images(results)?
+            // In request order, whichever finished first.
+            results.sort_by_key(|(index, _)| *index);
+            merge_images(results.into_iter().map(|(_, r)| r).collect())?
         };
         Ok(SubmitOutcome::Sync(response))
+    }
+
+    /// Everything submit would refuse before sending: Veo and Imagen (not
+    /// served by the Gemini API), and the request's parameters.
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
+        let model = request.model.split().1;
+        // Neither is served here any more: refused, so the caller can move
+        // to a binding that serves it (Vertex), not sent somewhere wrong.
+        if is_veo(model) {
+            return Err(KalpaError::ProviderError {
+                status: 404,
+                message: format!(
+                    "gemini: {model} is not served by the Gemini API (Veo was shut down there); use a gemini-omni model, or Veo on Vertex"
+                ),
+            });
+        }
+        if model.starts_with("imagen") {
+            return Err(KalpaError::ProviderError {
+                status: 404,
+                message: format!(
+                    "gemini: {model} is not served by the Gemini API (Imagen was shut down there); use a Gemini image model, or Imagen on Vertex"
+                ),
+            });
+        }
+        if wants_video(model, request) {
+            return omni_body(model, request, true).map(|_| ());
+        }
+        generate_content_body(request)?;
+        if request
+            .response_modalities
+            .as_ref()
+            .is_some_and(|m| m.contains(&Modality::Image))
+        {
+            image_count(request)?;
+        }
+        Ok(())
     }
 
     /// Resume an Omni video whose delivery failed after it was made: fetch
@@ -1082,13 +1146,11 @@ impl GenerationProvider for GeminiProvider {
             .unwrap_or_default()
             .to_string();
         let Some((mime, video)) = omni_video(&interaction["steps"]) else {
-            return Ok(match interaction["status"].as_str().unwrap_or_default() {
-                "in_progress" => PollStatus::InProgress,
-                "failed" | "cancelled" => PollStatus::Failed(interaction_failure(&interaction)),
-                other => PollStatus::Failed(JobFailure::new(
-                    FailureKind::Unknown,
-                    format!("the interaction ended without a video ({other})"),
-                )),
+            let status = interaction["status"].as_str().unwrap_or_default();
+            return Ok(if interaction_ended(status) || status.is_empty() {
+                PollStatus::Failed(interaction_failure(&interaction))
+            } else {
+                PollStatus::InProgress
             });
         };
         let part = match video {
@@ -1199,6 +1261,124 @@ mod tests {
     }
 
     #[test]
+    fn google_errors_are_read_by_status_then_code() {
+        let kind = |error: Value| google_failure(&error).kind;
+        // The status name wins over a numeric code.
+        assert_eq!(
+            kind(json!({"code": 2, "status": "PERMISSION_DENIED", "message": "x"})),
+            FailureKind::PermissionDenied
+        );
+        assert_eq!(kind(json!({"code": 7})), FailureKind::PermissionDenied);
+        assert_eq!(kind(json!({"code": 16})), FailureKind::Unauthenticated);
+        assert_eq!(kind(json!({"code": 5})), FailureKind::NotFound);
+        assert_eq!(kind(json!({"code": 12})), FailureKind::Unimplemented);
+        assert_eq!(kind(json!({"code": 9})), FailureKind::InvalidArgument);
+        // A code of 100 or more is an HTTP status.
+        assert_eq!(kind(json!({"code": 429})), FailureKind::ResourceExhausted);
+        assert_eq!(kind(json!({"code": 404})), FailureKind::NotFound);
+        assert_eq!(kind(json!({"code": 503})), FailureKind::Unavailable);
+        // Mentioning safety is not a safety refusal; being blocked is.
+        assert_eq!(
+            kind(json!({"code": 3, "message": "safety_settings is invalid"})),
+            FailureKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(json!({"code": 3, "message": "The prompt violates our usage guidelines"})),
+            FailureKind::ContentPolicy
+        );
+        // RetryInfo becomes retry_after.
+        let failure = google_failure(&json!({
+            "code": 8, "status": "RESOURCE_EXHAUSTED", "message": "quota",
+            "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "17.5s"}],
+        }));
+        assert_eq!(failure.kind, FailureKind::ResourceExhausted);
+        assert_eq!(failure.retry_after, Some(Duration::from_millis(17_500)));
+    }
+
+    #[test]
+    fn an_interaction_without_a_video_is_over_unless_it_is_still_running() {
+        let ended = |status: &str| {
+            omni_result(
+                "gemini",
+                "m",
+                &json!({"id": "v1_a", "status": status}),
+                true,
+            )
+            .unwrap_err()
+        };
+        for status in ["completed", "incomplete"] {
+            let error = ended(status);
+            assert!(error.accepted_job().is_none(), "{status}: {error:?}");
+            assert!(matches!(
+                error,
+                KalpaError::ProviderError { status: 502, .. }
+            ));
+        }
+        assert!(ended("cancelled").accepted_job().is_none());
+        // Still running: the job on the Gemini API, an unknown on Vertex.
+        let running = json!({"id": "v1_a", "status": "in_progress"});
+        let error = omni_result("gemini", "m", &running, true).unwrap_err();
+        assert_eq!(
+            error
+                .accepted_job()
+                .map(|j| j.handle.provider_request_id.as_str()),
+            Some("v1_a")
+        );
+        let error = omni_result("vertex", "m", &running, false).unwrap_err();
+        assert!(
+            matches!(error, KalpaError::SubmitOutcomeUnknown { .. }),
+            "{error:?}"
+        );
+        assert!(!error.is_safe_to_resubmit());
+    }
+
+    #[test]
+    fn merged_images_count_images_in_request_order() {
+        let reply = |data: &[&str]| {
+            Ok(GenerationResponse {
+                model: "m".into(),
+                parts: data
+                    .iter()
+                    .map(|d| Part::Image {
+                        url: None,
+                        b64_data: Some(d.to_string()),
+                        mime: None,
+                    })
+                    .collect(),
+                usage: None,
+            })
+        };
+        let error = merge_images(vec![
+            reply(&["a", "b"]),
+            Err(KalpaError::ProviderError {
+                status: 500,
+                message: "x".into(),
+            }),
+            reply(&["c"]),
+        ])
+        .unwrap_err();
+        let KalpaError::Partial {
+            response,
+            requested,
+            delivered,
+            ..
+        } = error
+        else {
+            panic!("expected Partial")
+        };
+        assert_eq!((requested, delivered), (3, 3));
+        let order: Vec<_> = response
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Image { b64_data, .. } => b64_data.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["a", "b", "c"]);
+    }
+
+    #[test]
     fn sizes_become_their_ratio_and_only_a_larger_output_is_spelled_out() {
         let config = |params: Value| {
             generate_content_body(&image_request(params)).unwrap()["generationConfig"]
@@ -1227,12 +1407,14 @@ mod tests {
             config(json!({"image_config": {"aspect_ratio": "4:5", "image_size": "2K"}})),
             json!({"aspectRatio": "4:5", "imageSize": "2K"})
         );
-        // A size or ratio no Gemini image model makes is refused, not snapped.
-        for params in [
-            json!({"size": "1000x900"}),
-            json!({"aspect_ratio": "2.39:1"}),
-            json!({"size": "large"}),
-        ] {
+        // A size is a hint: the nearest ratio the model makes.
+        assert_eq!(
+            config(json!({"size": "1000x900"})),
+            json!({"aspectRatio": "1:1"})
+        );
+        // An explicit ratio no Gemini image model makes, or a size that is
+        // not one, is refused, not snapped.
+        for params in [json!({"aspect_ratio": "2.39:1"}), json!({"size": "large"})] {
             assert!(
                 matches!(
                     generate_content_body(&image_request(params.clone())),
