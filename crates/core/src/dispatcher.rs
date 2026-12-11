@@ -47,8 +47,9 @@ pub struct GenerationOutput {
     /// name, Gemini interaction id), when it gave one: for audit.
     pub provider_request_id: Option<String>,
     /// What the provider was sent for the media parameters: the ratio and
-    /// resolution a `size` hint became, the outputs asked for. Empty from
-    /// [`Dispatcher::resume`] and for providers that do not report it.
+    /// resolution a `size` hint became, the outputs asked for. From
+    /// [`Dispatcher::resume`], what the stored job recorded
+    /// ([`AcceptedJob::applied`]). Empty for providers that do not report it.
     pub applied: AppliedParams,
 }
 
@@ -398,7 +399,7 @@ impl Dispatcher {
                 }
             })
             .await
-            .map_err(|error| on_submit_error(error, bound))?;
+            .map_err(|error| on_submit_error(error, bound, &applied))?;
 
         match outcome {
             SubmitOutcome::Sync(response) => {
@@ -431,6 +432,7 @@ impl Dispatcher {
                     // Only when the provider honours `n` (Sora, say, makes
                     // one whatever it says).
                     expected_outputs: applied.outputs.filter(|n| *n > 1),
+                    applied: applied.clone(),
                 };
                 set_stage(Stage::Accepted(job.clone()));
                 let mut cancellation = self.cancellation(provider, &job);
@@ -446,14 +448,21 @@ impl Dispatcher {
                     }
                     Err(panic) => Err(panic),
                 };
-                if finished.is_err() {
+                if let Err(panic) = finished {
                     // Left running: nothing was abandoned, and the caller
                     // gets the job.
                     cancellation.handle = None;
+                    let what = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "a non-string payload".into());
                     return Err(KalpaError::AfterAcceptance {
                         job: Box::new(job),
                         cancel_requested: false,
-                        source: Box::new(KalpaError::Other("the on_accepted hook panicked".into())),
+                        source: Box::new(KalpaError::Other(crate::http::scrub(&format!(
+                            "the on_accepted hook panicked: {what}"
+                        )))),
                     });
                 }
                 let response = self
@@ -589,7 +598,7 @@ impl Dispatcher {
                 provider_slug: job.provider_slug.clone(),
                 region: job.region.clone(),
                 provider_request_id: Some(job.handle.provider_request_id.clone()),
-                applied: AppliedParams::default(),
+                applied: job.applied.clone(),
             })
         };
         tokio::time::timeout(self.generation_timeout, run)
@@ -704,7 +713,7 @@ enum Stage {
 /// dispatcher's key or region), and a failure after the request may have
 /// been taken up (a broken connection once sent, an unreadable 2xx) as
 /// [`KalpaError::SubmitOutcomeUnknown`].
-fn on_submit_error(error: KalpaError, bound: &Binding) -> KalpaError {
+fn on_submit_error(error: KalpaError, bound: &Binding, applied: &AppliedParams) -> KalpaError {
     match error {
         KalpaError::AfterAcceptance {
             mut job,
@@ -714,6 +723,7 @@ fn on_submit_error(error: KalpaError, bound: &Binding) -> KalpaError {
             job.provider = bound.provider.clone();
             job.provider_slug = bound.provider_slug.clone();
             job.region = bound.region.clone();
+            job.applied = applied.clone();
             KalpaError::AfterAcceptance {
                 job,
                 cancel_requested,
@@ -1478,6 +1488,7 @@ mod tests {
                 response_url: None,
             },
             expected_outputs: None,
+            applied: Default::default(),
         };
         let error = dispatcher.resume(&job).await.unwrap_err();
         assert_eq!(error.accepted_job(), Some(&job));
@@ -1678,9 +1689,22 @@ mod tests {
                 "{error:?}"
             );
             assert!(!error.is_safe_to_resubmit());
+            // The panic's message is kept.
+            assert!(
+                error.to_string().contains("the database is down"),
+                "{error}"
+            );
             assert_eq!(provider.polls.load(SeqCst), 0);
             assert_eq!(cancels_settle(&provider, 0).await, 0, "cancel={cancel}");
         }
+        // A formatted (String) payload too.
+        let error = scripted(Scripted::new(vec![]))
+            .generate_with(&GenerationRequest::prompt("flux-dev", "a cat"), |_| async {
+                panic!("row {} is locked", 7)
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("row 7 is locked"), "{error}");
         // Panicking while building the future is caught too.
         let error = scripted(Scripted::new(vec![]))
             .generate_with(

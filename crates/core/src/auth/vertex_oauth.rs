@@ -193,10 +193,7 @@ async fn exchange_jwt_for_token(token_uri: &str, jwt: &str) -> KalpaResult<Token
         .map_err(KalpaError::from)?;
 
     if !response.status().is_success() {
-        let status = response.status();
-        return Err(KalpaError::Auth(format!(
-            "OAuth token exchange failed ({status})"
-        )));
+        return Err(exchange_refused(response.status().as_u16()));
     }
 
     let bytes = crate::http::read_bounded(response, 64 * 1024).await?;
@@ -204,6 +201,22 @@ async fn exchange_jwt_for_token(token_uri: &str, jwt: &str) -> KalpaResult<Token
         .map_err(|_| KalpaError::Auth("Invalid OAuth token response".into()))?;
 
     Ok(token_response)
+}
+
+/// A token exchange the OAuth server did not grant. Only a refusal of the
+/// credentials (400 `invalid_grant`, 401, 403) is an auth failure; the
+/// server being down, slow or rate limited is a 503 that may pass (nothing
+/// was sent to the model yet).
+fn exchange_refused(status: u16) -> KalpaError {
+    match status {
+        400..=499 if !matches!(status, 408 | 429) => {
+            KalpaError::Auth(format!("OAuth token exchange failed ({status})"))
+        }
+        _ => KalpaError::ProviderError {
+            status: 503,
+            message: format!("OAuth token exchange failed ({status}); try again"),
+        },
+    }
 }
 
 fn validate_token_uri(uri: &str) -> KalpaResult<()> {
@@ -237,6 +250,25 @@ impl std::fmt::Debug for VertexAuthToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_credential_refusal_is_an_auth_failure() {
+        for status in [400, 401, 403] {
+            assert!(
+                matches!(exchange_refused(status), KalpaError::Auth(_)),
+                "{status}"
+            );
+        }
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(
+                matches!(
+                    exchange_refused(status),
+                    KalpaError::ProviderError { status: 503, .. }
+                ),
+                "{status}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_untrusted_token_endpoints() {
         for uri in [

@@ -221,14 +221,16 @@ impl KalpaError {
         }
     }
 
-    /// This error from a submit that itself generates (an Omni video, an
-    /// image call, a queue submit), as the caller should read it: a 500, 502
-    /// or 504 may come after the provider took the request up (a gateway
-    /// timing out on a generation that goes on, a crash after the work was
-    /// queued), so it is [`KalpaError::SubmitOutcomeUnknown`], as is a
-    /// transport failure once sent. A 503 or 429 is a refusal before
-    /// anything ran, and stays as it is.
-    pub(crate) fn after_generating_submit(
+    /// This error from a long synchronous generation (an Omni video: one
+    /// call that runs for minutes), as the caller should read it: a 500,
+    /// 502 or 504 may come while the video is being made or after (a
+    /// gateway timing out on a generation that goes on), so it is
+    /// [`KalpaError::SubmitOutcomeUnknown`], as is a transport failure once
+    /// sent. A 503 or 429 is a refusal before anything ran, and stays as it
+    /// is. Short calls (an image, a Veo or fal enqueue) do not use this: a
+    /// 5xx there is an ordinary failure (not billed; no operation or queue
+    /// entry exists).
+    pub(crate) fn after_long_generation(
         self,
         provider: impl Into<String>,
         provider_slug: impl Into<String>,
@@ -338,13 +340,13 @@ mod tests {
     }
 
     #[test]
-    fn a_generating_submit_5xx_is_an_unknown_outcome_but_overload_is_not() {
+    fn a_long_generation_5xx_is_an_unknown_outcome_but_overload_is_not() {
         let error = |status| KalpaError::ProviderError {
             status,
             message: "x".into(),
         };
         for status in [500, 502, 504] {
-            let e = error(status).after_generating_submit("gemini", "omni");
+            let e = error(status).after_long_generation("gemini", "omni");
             assert!(
                 matches!(e, KalpaError::SubmitOutcomeUnknown { .. }),
                 "{status}"
@@ -352,7 +354,7 @@ mod tests {
             assert!(!e.is_safe_to_resubmit());
         }
         for status in [503, 429, 400] {
-            let e = error(status).after_generating_submit("gemini", "omni");
+            let e = error(status).after_long_generation("gemini", "omni");
             assert!(matches!(e, KalpaError::ProviderError { .. }), "{status}");
             assert!(e.is_safe_to_resubmit());
         }

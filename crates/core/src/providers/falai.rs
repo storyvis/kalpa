@@ -895,11 +895,7 @@ impl GenerationProvider for FalAIProvider {
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let (model_id, body) = fal_request(request)?;
-        // A 5xx or a broken reply may come after the job was queued.
-        let submit = self
-            .submit_direct(&model_id, &body)
-            .await
-            .map_err(|e| e.after_generating_submit("fal", &model_id))?;
+        let submit = self.submit_direct(&model_id, &body).await?;
         Ok(SubmitOutcome::Async(JobHandle {
             provider_request_id: submit.request_id,
             poll_url: Some(submit.status_url),

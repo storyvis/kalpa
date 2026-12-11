@@ -256,6 +256,7 @@ async fn cancelling_a_veo_job_asks_the_operations_api() {
             response_url: None,
         },
         expected_outputs: None,
+        applied: Default::default(),
     };
     dispatcher(&server).cancel(&job).await.unwrap();
 }
@@ -279,6 +280,7 @@ async fn a_cancel_vertex_refuses_is_an_error_not_a_pretend_success() {
             response_url: None,
         },
         expected_outputs: None,
+        applied: Default::default(),
     };
     let error = dispatcher(&server).cancel(&job).await.unwrap_err();
     assert!(error.to_string().contains("not supported"), "{error}");
@@ -446,6 +448,7 @@ async fn cancelling_an_interaction_posts_its_cancel() {
             response_url: None,
         },
         expected_outputs: None,
+        applied: Default::default(),
     };
     dispatcher(&server).cancel(&job).await.unwrap();
 }
@@ -769,6 +772,7 @@ async fn a_resumed_veo_job_is_polled_in_the_location_its_operation_names() {
             response_url: None,
         },
         expected_outputs: None,
+        applied: Default::default(),
     };
     dispatcher(&server).resume(&job).await.unwrap();
 }
@@ -813,4 +817,108 @@ async fn sora_sizes_reach_omni_as_its_nearest_ratio() {
         .generate(&video("omni", json!({"size": "1792x1024"})))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn the_job_records_what_was_sent_and_a_resume_reports_it() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(google_error(404))
+        .mount(&server)
+        .await;
+    let d = dispatcher(&server);
+    let seen = std::sync::Mutex::new(None);
+    let error = d
+        .generate_with(&video("veo", json!({"size": "1920x1080"})), |job| {
+            let seen = &seen;
+            async move { *seen.lock().unwrap() = Some(job) }
+        })
+        .await
+        .unwrap_err();
+    let job = seen.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(job.applied.aspect_ratio.as_deref(), Some("16:9"));
+    assert_eq!(job.applied.resolution.as_deref(), Some("1080p"));
+    assert_eq!(error.accepted_job(), Some(&job));
+    // It is stored with the job...
+    let stored = serde_json::to_value(&job).unwrap();
+    assert_eq!(
+        stored["applied"],
+        json!({"aspect_ratio": "16:9", "resolution": "1080p", "outputs": null})
+    );
+    // ...and a resumed job reports it.
+    server.reset().await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(veo_done())
+        .mount(&server)
+        .await;
+    let job: AcceptedJob = serde_json::from_value(stored).unwrap();
+    let output = d.resume(&job).await.unwrap();
+    assert_eq!(output.applied, job.applied);
+    // A job stored before the field existed still reads, with nothing.
+    let old: AcceptedJob = serde_json::from_value(json!({
+        "provider": "vertex", "provider_slug": VEO, "region": null,
+        "handle": {"provider_request_id": OPERATION, "poll_url": null, "response_url": null},
+    }))
+    .unwrap();
+    assert!(old.applied.is_empty());
+    assert!(serde_json::to_value(&old).unwrap().get("applied").is_none());
+}
+
+/// A short call's 5xx is an ordinary failure: nothing is billed and no
+/// operation or queue entry exists, so another binding may take it.
+#[tokio::test]
+async fn a_short_calls_5xx_is_safe_to_fail_over() {
+    let cases = [
+        (
+            "nano",
+            "/v1beta/models/gemini-3.1-flash-image:generateContent".to_string(),
+            500,
+        ),
+        ("imagen", imagen_path(), 500),
+        ("veo", veo_path("predictLongRunning"), 502),
+    ];
+    for (model, endpoint, status) in cases {
+        let server = MockServer::start().await;
+        Mock::given(path(endpoint))
+            .respond_with(google_error(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let request = if model == "veo" {
+            video(model, json!({}))
+        } else {
+            image(model, json!({}))
+        };
+        let error = dispatcher(&server).generate(&request).await.unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::ProviderError { status: s, .. } if *s == status),
+            "{model}: {error:?}"
+        );
+        assert!(error.is_safe_to_resubmit(), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_size_that_disagrees_with_the_ratio_is_refused_for_video() {
+    let server = MockServer::start().await;
+    let d = dispatcher(&server);
+    for model in ["veo", "omni"] {
+        let error = d
+            .validate(&video(
+                model,
+                json!({"aspect_ratio": "16:9", "size": "1024x1792"}),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "size"),
+            "{model}: {error:?}"
+        );
+        d.validate(&video(
+            model,
+            json!({"aspect_ratio": "9:16", "size": "1024x1792"}),
+        ))
+        .unwrap();
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

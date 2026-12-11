@@ -51,6 +51,11 @@ pub struct AppliedParams {
 }
 
 impl AppliedParams {
+    /// Whether nothing is reported.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// From the body a provider will send: the first of the dotted paths in
     /// `ratio` / `resolution` that holds a string.
     pub(crate) fn read(
@@ -91,10 +96,15 @@ pub struct AcceptedJob {
     pub region: Option<String>,
     /// The provider's handle to the job.
     pub handle: JobHandle,
-    /// How many outputs (images) the request asked for, when more than one:
-    /// a result with fewer is [`KalpaError::Partial`].
+    /// How many outputs (images) the provider will make, when more than one
+    /// and it honours `n`: a result with fewer is [`KalpaError::Partial`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_outputs: Option<u32>,
+    /// What the provider was sent (see [`AppliedParams`]), so a stored job
+    /// says what it is making, and [`crate::Dispatcher::resume`] reports it.
+    /// Absent in jobs stored before it existed.
+    #[serde(default, skip_serializing_if = "AppliedParams::is_empty")]
+    pub applied: AppliedParams,
 }
 
 /// Result of submitting a generation. A synchronous provider finishes inline;

@@ -133,6 +133,17 @@ pub(crate) fn aspect_ratio(
     supported: &[&'static str],
 ) -> KalpaResult<Option<&'static str>> {
     if let Some((ratio, want)) = explicit_ratio(params)? {
+        // A size sent alongside must be the same shape: which one was meant
+        // is not guessed.
+        if let Some((w, h)) = size(params)? {
+            if !same_ratio(want, w as f64 / h as f64) {
+                return Err(KalpaError::unsupported(
+                    "size",
+                    format!("{w}x{h} disagrees with aspect_ratio {ratio}; send one, or both alike"),
+                    supported,
+                ));
+            }
+        }
         return match nearest_ratio(want, supported) {
             Some((name, true)) => Ok(Some(name)),
             Some((name, false)) if allow_nearest(params) => Ok(Some(name)),
@@ -318,6 +329,14 @@ mod tests {
         assert_eq!(imagen(json!({"size": "1536x1024"})).unwrap(), Some("4:3"));
         assert_eq!(imagen(json!({"size": "1024x1536"})).unwrap(), Some("3:4"));
         assert!(imagen(json!({"aspect_ratio": "3:2"})).is_err());
+        // An explicit ratio and a size must agree.
+        assert_eq!(
+            ratio(json!({"aspect_ratio": "16:9", "size": "1792x1024"})).unwrap(),
+            Some("16:9")
+        );
+        let (param, _) =
+            unsupported(ratio(json!({"aspect_ratio": "16:9", "size": "1024x1792"})).unwrap_err());
+        assert_eq!(param, "size");
         assert!(ratio(json!({"size": "large"})).is_err());
         assert!(ratio(json!({"aspect_ratio": "wide"})).is_err());
     }

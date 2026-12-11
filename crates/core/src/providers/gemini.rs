@@ -729,6 +729,25 @@ pub(crate) fn omni_body(
     Ok(json!({"model": model, "input": input, "response_format": format}))
 }
 
+/// Veo and Imagen are not served by the Gemini API any more: refused, so
+/// the caller can move to a binding that serves them (Vertex), not sent
+/// somewhere wrong.
+fn unserved(model: &str) -> KalpaResult<()> {
+    let (family, instead) = if is_veo(model) {
+        ("Veo", "a gemini-omni model, or Veo on Vertex")
+    } else if model.starts_with("imagen") {
+        ("Imagen", "a Gemini image model, or Imagen on Vertex")
+    } else {
+        return Ok(());
+    };
+    Err(KalpaError::ProviderError {
+        status: 404,
+        message: format!(
+            "gemini: {model} is not served by the Gemini API ({family} was shut down there); use {instead}"
+        ),
+    })
+}
+
 /// What an Omni body asks for.
 pub(crate) fn omni_applied(body: &Value) -> AppliedParams {
     AppliedParams::read(
@@ -800,6 +819,7 @@ pub(crate) fn omni_result(
                     response_url: None,
                 },
                 expected_outputs: None,
+                applied: Default::default(),
             },
             running,
         )),
@@ -938,20 +958,17 @@ impl GeminiProvider {
         body: &Value,
     ) -> KalpaResult<GenerationResponse> {
         let url = format!("{}/models/{model}:generateContent", self.base_url);
-        // The call is the generation: a 5xx or a broken reply may come after
-        // it ran.
-        let reply = async {
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-goog-api-key", self.key())
-                .json(body)
-                .send()
-                .await?;
-            crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await
-        }
-        .await
-        .map_err(|e| e.after_generating_submit("gemini", model))?;
+        // A short call: a 5xx is an ordinary failure (a failed request is
+        // not billed). A broken connection once sent, or an unreadable 2xx,
+        // is read by the dispatcher as an unknown outcome.
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-goog-api-key", self.key())
+            .json(body)
+            .send()
+            .await?;
+        let reply = crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await?;
         parse_generate_content(model, wants_image, reply)
     }
 
@@ -1029,7 +1046,9 @@ impl GenerationProvider for GeminiProvider {
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let model = request.model.split().1;
-        self.validate(request)?;
+        // The parameters are checked as the bodies are built below (and by
+        // the dispatcher before admission); only the model refusal is not.
+        unserved(model)?;
         if wants_video(model, request) {
             let body = omni_body(model, request, true)?;
             // One call that runs for minutes: a 5xx or a broken connection
@@ -1045,7 +1064,7 @@ impl GenerationProvider for GeminiProvider {
                 crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await
             }
             .await
-            .map_err(|e| e.after_generating_submit("gemini", model))?;
+            .map_err(|e| e.after_long_generation("gemini", model))?;
             let id = interaction["id"].as_str().map(str::to_string);
             let part = match omni_result("gemini", model, &interaction, true)? {
                 (mime, OmniVideo::Data(data)) => Part::Video {
@@ -1069,6 +1088,7 @@ impl GenerationProvider for GeminiProvider {
                                     response_url: Some(uri),
                                 },
                                 expected_outputs: None,
+                                applied: Default::default(),
                             },
                             KalpaError::ProviderError {
                                 status: 502,
@@ -1131,24 +1151,7 @@ impl GenerationProvider for GeminiProvider {
     /// served by the Gemini API), and the request's parameters.
     fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
         let model = request.model.split().1;
-        // Neither is served here any more: refused, so the caller can move
-        // to a binding that serves it (Vertex), not sent somewhere wrong.
-        if is_veo(model) {
-            return Err(KalpaError::ProviderError {
-                status: 404,
-                message: format!(
-                    "gemini: {model} is not served by the Gemini API (Veo was shut down there); use a gemini-omni model, or Veo on Vertex"
-                ),
-            });
-        }
-        if model.starts_with("imagen") {
-            return Err(KalpaError::ProviderError {
-                status: 404,
-                message: format!(
-                    "gemini: {model} is not served by the Gemini API (Imagen was shut down there); use a Gemini image model, or Imagen on Vertex"
-                ),
-            });
-        }
+        unserved(model)?;
         if wants_video(model, request) {
             return omni_body(model, request, true).map(|body| omni_applied(&body));
         }

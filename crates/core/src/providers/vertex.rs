@@ -263,14 +263,7 @@ impl VertexProvider {
                         inner.refresh_failed_at = Some(std::time::Instant::now());
                         tracing::warn!(%error, "Vertex AI token refresh failed; the current token is still valid");
                     }
-                    // Nothing was sent to Vertex yet: an auth failure (safe
-                    // to fail over), never a transport error that could read
-                    // as "the request may have been taken up".
-                    Err(error) => {
-                        return Err(KalpaError::Auth(crate::http::scrub(&format!(
-                            "Vertex AI access token could not be minted: {error}"
-                        ))))
-                    }
+                    Err(error) => return Err(token_mint_failure(error)),
                 }
             }
         }
@@ -947,7 +940,7 @@ impl GenerationProvider for VertexProvider {
             let interaction = self
                 .post_json(url, &gemini::omni_body(&model, request, false)?)
                 .await
-                .map_err(|e| e.after_generating_submit("vertex", &model))?;
+                .map_err(|e| e.after_long_generation("vertex", &model))?;
             let part = match gemini::omni_result("vertex", &model, &interaction, false)? {
                 (mime, gemini::OmniVideo::Data(data)) => Part::Video {
                     url: format!("data:{mime};base64,{data}"),
@@ -975,10 +968,7 @@ impl GenerationProvider for VertexProvider {
         // Veo: a long-running operation, polled by `poll`.
         if gemini::is_veo(&model) || wants(Modality::Video) {
             let url = self.model_url(&self.video_location, &model, "predictLongRunning");
-            let operation = self
-                .post_json(url, &gemini::veo_body(request)?)
-                .await
-                .map_err(|e| e.after_generating_submit("vertex", &model))?;
+            let operation = self.post_json(url, &gemini::veo_body(request)?).await?;
             let name = operation["name"].as_str().unwrap_or_default();
             // Vertex answered 200: the operation is running. A name that
             // cannot be used is not a refusal the caller may resubmit after.
@@ -1001,12 +991,9 @@ impl GenerationProvider for VertexProvider {
             let calls = gemini::image_count(request)?;
             let results = futures_util::stream::iter(0..calls)
                 .map(|_| async {
-                    self.post_json(url.clone(), &body)
-                        .await
-                        .map_err(|e| e.after_generating_submit("vertex", &model))
-                        .and_then(|v| {
-                            gemini::parse_generate_content(&model, wants(Modality::Image), v)
-                        })
+                    self.post_json(url.clone(), &body).await.and_then(|v| {
+                        gemini::parse_generate_content(&model, wants(Modality::Image), v)
+                    })
                 })
                 // In request order (`buffered`, not `buffer_unordered`).
                 .buffered(IMAGE_CALLS_AT_ONCE)
@@ -1121,6 +1108,27 @@ impl GenerationProvider for VertexProvider {
         } else {
             AppliedParams::default()
         })
+    }
+}
+
+/// Why a request could not get an access token. Nothing was sent to Vertex
+/// yet, so it is never a transport error that could read as "the request
+/// may have been taken up": the OAuth server refusing the credentials is
+/// [`KalpaError::Auth`] (and a bad configuration stays `Config`), anything
+/// else (the token server down, slow, unreachable) a 503 that may pass, so
+/// the caller can fail over or retry.
+fn token_mint_failure(error: KalpaError) -> KalpaError {
+    match error {
+        KalpaError::Auth(message) => KalpaError::Auth(crate::http::scrub(&format!(
+            "Vertex AI access token could not be minted: {message}"
+        ))),
+        error @ KalpaError::Config(_) => error,
+        other => KalpaError::ProviderError {
+            status: 503,
+            message: crate::http::scrub(&format!(
+                "Vertex AI access token could not be minted (nothing was sent): {other}"
+            )),
+        },
     }
 }
 
@@ -1275,10 +1283,7 @@ impl VertexProvider {
     ) -> KalpaResult<GenerationResponse> {
         let (body, n) = imagen_body(request)?;
         let url = self.model_url(&self.location, model, "predict");
-        let reply = self
-            .post_json(url, &body)
-            .await
-            .map_err(|e| e.after_generating_submit("vertex", model))?;
+        let reply = self.post_json(url, &body).await?;
         parse_imagen(model, n, reply)
     }
 }
@@ -1442,6 +1447,35 @@ mod auth_tests {
 mod media_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_token_that_cannot_be_minted_is_auth_only_when_refused() {
+        let refused = token_mint_failure(KalpaError::Auth("invalid_grant".into()));
+        assert!(matches!(refused, KalpaError::Auth(_)), "{refused:?}");
+        // The token server being down is not a key problem: a 503 that may
+        // pass, safe to resubmit or fail over.
+        let down = token_mint_failure(KalpaError::ProviderError {
+            status: 503,
+            message: "OAuth token exchange failed (502)".into(),
+        });
+        assert!(
+            matches!(down, KalpaError::ProviderError { status: 503, .. }),
+            "{down:?}"
+        );
+        assert!(down.is_safe_to_resubmit());
+        let built = reqwest::Client::new().get("not a url").build().unwrap_err();
+        let unreachable = token_mint_failure(KalpaError::Http(built));
+        assert!(
+            matches!(unreachable, KalpaError::ProviderError { status: 503, .. }),
+            "{unreachable:?}"
+        );
+        assert!(unreachable.is_safe_to_resubmit());
+        // Never read as "may have been sent", even by the Omni path.
+        assert!(matches!(
+            unreachable.after_long_generation("vertex", "omni"),
+            KalpaError::ProviderError { status: 503, .. }
+        ));
+    }
 
     #[test]
     fn an_operation_is_reached_in_its_own_location() {
