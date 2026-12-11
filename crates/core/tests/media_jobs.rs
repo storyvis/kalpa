@@ -1,0 +1,595 @@
+//! Accepted media jobs and media parameters, end to end through the
+//! dispatcher against mocked Google endpoints (no real provider is called).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kalpa_core::generation::{GenerationRequest, Modality, Part};
+use kalpa_core::providers::{GeminiProvider, VertexProvider};
+use kalpa_core::{
+    AcceptedJob, AimdConfig, Binding, Dispatcher, GenerationProvider, KalpaError, LimiterRegistry,
+    ModelInfo, Registry,
+};
+use serde_json::{json, Value};
+use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const PROJECT: &str = "test-project";
+const VEO: &str = "veo-3.1-generate-001";
+const OPERATION: &str =
+    "projects/test-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-1";
+
+fn model(slug: &str, provider: &str, provider_slug: &str, region: Option<&str>) -> ModelInfo {
+    ModelInfo {
+        slug: slug.into(),
+        display_name: slug.into(),
+        supported_gen_types: vec![],
+        input_modalities: vec![Modality::Text, Modality::Image],
+        output_modalities: vec![Modality::Image, Modality::Video],
+        bindings: vec![Binding {
+            provider: provider.into(),
+            provider_slug: provider_slug.into(),
+            region: region.map(str::to_string),
+            async_only: false,
+            priority: 0,
+        }],
+    }
+}
+
+fn dispatcher(server: &MockServer) -> Dispatcher {
+    let registry = Registry::new(vec![
+        model("veo", "vertex", VEO, Some("us-central1")),
+        model("imagen", "vertex", "imagen-4.0-generate-001", None),
+        model("omni", "gemini", "gemini-omni-1.2-flash", None),
+        model("nano", "gemini", "gemini-3.1-flash-image", None),
+        model("veo-on-gemini", "gemini", "veo-3.1-generate-preview", None),
+        model(
+            "imagen-on-gemini",
+            "gemini",
+            "imagen-4.0-generate-001",
+            None,
+        ),
+    ]);
+    let vertex = VertexProvider::new("token".into(), PROJECT.into(), "us-central1".into(), None)
+        .with_base_url(&server.uri());
+    let gemini =
+        GeminiProvider::new("key".into()).with_base_url(&format!("{}/v1beta", server.uri()));
+    let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
+    providers.insert("vertex".into(), Arc::new(vertex));
+    providers.insert("gemini".into(), Arc::new(gemini));
+    Dispatcher::new(
+        registry,
+        providers,
+        Arc::new(LimiterRegistry::new(AimdConfig::default(), HashMap::new())),
+    )
+    .with_poll_interval(Duration::from_millis(10))
+}
+
+fn video(model: &str, params: Value) -> GenerationRequest {
+    GenerationRequest {
+        model: model.into(),
+        parts: vec![Part::text("a wave")],
+        params: Some(params),
+        response_modalities: Some(vec![Modality::Video]),
+    }
+}
+
+fn veo_path(method: &str) -> String {
+    format!("/v1/projects/{PROJECT}/locations/us-central1/publishers/google/models/{VEO}:{method}")
+}
+
+async fn mount_veo_submit(server: &MockServer, expect: u64) {
+    Mock::given(method("POST"))
+        .and(path(veo_path("predictLongRunning")))
+        .and(header("authorization", "Bearer token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": OPERATION})))
+        .expect(expect)
+        .mount(server)
+        .await;
+}
+
+fn veo_done() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "name": OPERATION, "done": true,
+        "response": {"videos": [{"bytesBase64Encoded": "bXA0IQ==", "mimeType": "video/mp4"}]},
+    }))
+}
+
+fn google_error(code: u16) -> ResponseTemplate {
+    ResponseTemplate::new(code)
+        .set_body_json(json!({"error": {"code": code, "message": "backend error"}}))
+}
+
+#[tokio::test]
+async fn a_veo_safety_refusal_is_a_content_policy_error_with_its_reason() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .and(body_partial_json(json!({"operationName": OPERATION})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": OPERATION, "done": true,
+            "response": {"raiMediaFilteredCount": 1, "raiMediaFilteredReasons": ["The video depicts violence."]},
+        })))
+        .mount(&server)
+        .await;
+    let error = dispatcher(&server)
+        .generate(&video("veo", json!({"aspect_ratio": "16:9"})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::ContentPolicy(m) if m.contains("The video depicts violence")),
+        "{error:?}"
+    );
+    assert!(!kalpa_core::is_retryable(&error));
+    assert_eq!(error.status(), Some(400));
+}
+
+#[tokio::test]
+async fn a_veo_operation_error_keeps_its_google_code() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": OPERATION, "done": true,
+            "error": {"code": 3, "message": "durationSeconds must be one of 4, 6, 8"},
+        })))
+        .mount(&server)
+        .await;
+    let error = dispatcher(&server)
+        .generate(&video("veo", json!({"seconds": 5})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::ProviderError { status: 400, message } if message.contains("durationSeconds")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_poll_failures_do_not_resubmit_the_video() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(google_error(500))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(veo_done())
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let output = dispatcher(&server)
+        .generate_with(&video("veo", json!({"size": "1280x720"})), |_| {})
+        .await
+        .unwrap();
+    assert!(
+        matches!(&output.response.parts[0], Part::Video { url, .. } if url == "data:video/mp4;base64,bXA0IQ==")
+    );
+    assert_eq!(output.provider_request_id.as_deref(), Some(OPERATION));
+    // The size became exactly what Veo was sent.
+    let submit: Value = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find(|r| r.url.path().ends_with(":predictLongRunning"))
+        .unwrap()
+        .body_json()
+        .unwrap();
+    assert_eq!(
+        submit["parameters"],
+        json!({"aspectRatio": "16:9", "resolution": "720p"})
+    );
+}
+
+#[tokio::test]
+async fn a_lost_poll_is_the_job_and_resuming_it_submits_nothing() {
+    let server = MockServer::start().await;
+    mount_veo_submit(&server, 1).await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(google_error(500))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(veo_path("fetchPredictOperation")))
+        .respond_with(veo_done())
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let dispatcher = dispatcher(&server)
+        .with_poll_failure_budget(1)
+        .with_cancel_abandoned_jobs(false);
+    let mut stored = None;
+    let error = dispatcher
+        .generate_with(&video("veo", json!({})), |job| {
+            stored = Some(serde_json::to_string(job).unwrap())
+        })
+        .await
+        .unwrap_err();
+    let job = error.accepted_job().cloned().expect("the job, to resume");
+    assert!(!error.is_safe_to_resubmit());
+    assert_eq!(job.provider, "vertex");
+    assert_eq!(job.provider_slug, VEO);
+    assert_eq!(job.region.as_deref(), Some("us-central1"));
+    assert_eq!(job.handle.provider_request_id, OPERATION);
+    let from_hook: AcceptedJob = serde_json::from_str(&stored.unwrap()).unwrap();
+    assert_eq!(from_hook, job);
+
+    let output = dispatcher.resume(&job).await.unwrap();
+    assert!(matches!(&output.response.parts[0], Part::Video { .. }));
+    // `expect(1)` on the submit is verified when the server drops.
+}
+
+#[tokio::test]
+async fn cancelling_a_veo_job_asks_the_operations_api() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/{OPERATION}:cancel")))
+        .and(header("authorization", "Bearer token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let job = AcceptedJob {
+        provider: "vertex".into(),
+        provider_slug: VEO.into(),
+        region: Some("us-central1".into()),
+        handle: kalpa_core::JobHandle {
+            provider_request_id: OPERATION.into(),
+            poll_url: None,
+            response_url: None,
+        },
+    };
+    dispatcher(&server).cancel(&job).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancel_vertex_refuses_is_an_error_not_a_pretend_success() {
+    let server = MockServer::start().await;
+    Mock::given(path(format!("/v1/{OPERATION}:cancel")))
+        .respond_with(ResponseTemplate::new(501).set_body_json(
+            json!({"error": {"code": 12, "message": "Operation cancellation is not supported", "status": "UNIMPLEMENTED"}}),
+        ))
+        .mount(&server)
+        .await;
+    let job = AcceptedJob {
+        provider: "vertex".into(),
+        provider_slug: VEO.into(),
+        region: None,
+        handle: kalpa_core::JobHandle {
+            provider_request_id: OPERATION.into(),
+            poll_url: None,
+            response_url: None,
+        },
+    };
+    let error = dispatcher(&server).cancel(&job).await.unwrap_err();
+    assert!(error.to_string().contains("not supported"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unsupported_video_ratio_is_refused_before_anything_is_sent() {
+    let server = MockServer::start().await;
+    let d = dispatcher(&server);
+    for (model, params, param) in [
+        ("veo", json!({"aspect_ratio": "2.39:1"}), "aspect_ratio"),
+        ("veo", json!({"size": "1024x1024"}), "size"),
+        ("veo", json!({"resolution": "8k"}), "resolution"),
+        ("omni", json!({"aspect_ratio": "2.39:1"}), "aspect_ratio"),
+        ("omni", json!({"seconds": 20}), "seconds"),
+        (
+            "omni",
+            json!({"negative_prompt": "blur"}),
+            "negative_prompt",
+        ),
+    ] {
+        let error = d.generate(&video(model, params.clone())).await.unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::UnsupportedParameter { param: p, .. } if p == param),
+            "{model} {params}: {error:?}"
+        );
+        assert!(error.is_safe_to_resubmit());
+    }
+    // An Omni input it cannot take is refused, not dropped.
+    let mut with_video = video("omni", json!({}));
+    with_video.parts.push(Part::Video {
+        url: "https://example.com/clip.mp4".into(),
+        mime: None,
+    });
+    let error = d.generate(&with_video).await.unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "video"),
+        "{error:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn veo_and_imagen_are_not_sent_to_the_gemini_api() {
+    let server = MockServer::start().await;
+    let d = dispatcher(&server);
+    for model in ["veo-on-gemini", "imagen-on-gemini"] {
+        let error = d.generate(&video(model, json!({}))).await.unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::ProviderError { status: 404, message } if message.contains("not served by the Gemini API")),
+            "{error:?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+fn omni_reply(file: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "id": "v1_abc", "status": "completed",
+        "steps": [{"type": "model_output", "content": [
+            {"type": "video", "mime_type": "video/mp4", "uri": file},
+        ]}],
+    }))
+}
+
+#[tokio::test]
+async fn an_omni_video_whose_download_is_refused_is_the_job_not_a_failure() {
+    let server = MockServer::start().await;
+    let file = format!("{}/v1beta/files/abc:download?alt=media", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions"))
+        .respond_with(omni_reply(&file))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/files/abc:download"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .set_body_json(json!({"error": {"code": 429, "message": "slow down"}})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    // Resumed later: the interaction carries the video inline.
+    Mock::given(method("GET"))
+        .and(path("/v1beta/interactions/v1_abc"))
+        .and(header("x-goog-api-key", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "v1_abc", "status": "completed", "model": "gemini-omni-1.2-flash",
+            "steps": [{"type": "model_output", "content": [
+                {"type": "video", "mime_type": "video/mp4", "data": "bXA0IQ=="},
+            ]}],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let d = dispatcher(&server);
+    let error = d
+        .generate(&video("omni", json!({"seconds": 6, "size": "720x1280"})))
+        .await
+        .unwrap_err();
+    assert!(!error.is_safe_to_resubmit());
+    assert!(!kalpa_core::is_retryable(&error));
+    assert!(!kalpa_core::is_rate_limit_rejection(&error));
+    let mut job = error.accepted_job().cloned().expect("the job");
+    assert_eq!(job.provider, "gemini");
+    assert_eq!(job.handle.provider_request_id, "v1_abc");
+    assert_eq!(job.handle.response_url.as_deref(), Some(file.as_str()));
+
+    // Resume from the interaction (not the refused file).
+    job.handle.response_url = None;
+    let output = d.resume(&job).await.unwrap();
+    assert!(
+        matches!(&output.response.parts[0], Part::Video { url, .. } if url == "data:video/mp4;base64,bXA0IQ==")
+    );
+    assert_eq!(output.response.model, "gemini-omni-1.2-flash");
+}
+
+#[tokio::test]
+async fn an_omni_video_reports_its_interaction_id() {
+    let server = MockServer::start().await;
+    let file = format!("{}/v1beta/files/abc:download?alt=media", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions"))
+        .respond_with(omni_reply(&file))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/files/abc:download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "video/mp4")
+                .set_body_bytes(b"mp4!".to_vec()),
+        )
+        .mount(&server)
+        .await;
+    let output = dispatcher(&server)
+        .generate_with(&video("omni", json!({})), |_| {
+            panic!("synchronous: nothing to hand over")
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.provider_request_id.as_deref(), Some("v1_abc"));
+}
+
+#[tokio::test]
+async fn cancelling_an_interaction_posts_its_cancel() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions/v1_abc/cancel"))
+        .and(header("x-goog-api-key", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let job = AcceptedJob {
+        provider: "gemini".into(),
+        provider_slug: "gemini-omni-1.2-flash".into(),
+        region: None,
+        handle: kalpa_core::JobHandle {
+            provider_request_id: "v1_abc".into(),
+            poll_url: None,
+            response_url: None,
+        },
+    };
+    dispatcher(&server).cancel(&job).await.unwrap();
+}
+
+fn imagen_path() -> String {
+    format!("/v1/projects/{PROJECT}/locations/global/publishers/google/models/imagen-4.0-generate-001:predict")
+}
+
+fn image(model: &str, params: Value) -> GenerationRequest {
+    GenerationRequest {
+        model: model.into(),
+        parts: vec![Part::text("a fox")],
+        params: Some(params),
+        response_modalities: Some(vec![Modality::Image]),
+    }
+}
+
+#[tokio::test]
+async fn imagen_is_sent_the_ratio_count_and_size_asked_for() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(imagen_path()))
+        .and(body_partial_json(json!({
+            "instances": [{"prompt": "a fox"}],
+            "parameters": {"sampleCount": 2, "aspectRatio": "9:16", "sampleImageSize": "2K", "negativePrompt": "blur"},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"predictions": [
+            {"bytesBase64Encoded": "QQ==", "mimeType": "image/png"},
+            {"bytesBase64Encoded": "Qg==", "mimeType": "image/png"},
+        ]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let response = dispatcher(&server)
+        .generate(&image(
+            "imagen",
+            json!({"n": 2, "size": "1152x2048", "negative_prompt": "blur"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.parts.len(), 2);
+}
+
+#[tokio::test]
+async fn imagen_refuses_what_it_cannot_do_and_reports_withheld_images() {
+    let server = MockServer::start().await;
+    let d = dispatcher(&server);
+    // Reference images, too many images, a ratio Imagen does not make.
+    let mut with_ref = image("imagen", json!({}));
+    with_ref
+        .parts
+        .push(Part::image_url("data:image/png;base64,QQ=="));
+    for (request, param) in [
+        (with_ref, "image"),
+        (image("imagen", json!({"n": 5})), "n"),
+        (
+            image("imagen", json!({"image_config": {"aspect_ratio": "21:9"}})),
+            "aspect_ratio",
+        ),
+    ] {
+        let error = d.generate(&request).await.unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::UnsupportedParameter { param: p, .. } if p == param),
+            "{param}: {error:?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Two asked for, one withheld: the one made is not lost.
+    Mock::given(path(imagen_path()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"predictions": [
+                {"bytesBase64Encoded": "QQ==", "mimeType": "image/png"},
+                {"raiFilteredReason": "The image was filtered for safety."},
+            ]})),
+        )
+        .mount(&server)
+        .await;
+    let error = d
+        .generate(&image("imagen", json!({"n": 2})))
+        .await
+        .unwrap_err();
+    let KalpaError::Partial {
+        response,
+        requested,
+        delivered,
+        reason,
+    } = &error
+    else {
+        panic!("expected Partial, got {error:?}")
+    };
+    assert_eq!((*requested, *delivered, response.parts.len()), (2, 1, 1));
+    assert!(reason.contains("filtered"), "{reason}");
+    assert!(!error.is_safe_to_resubmit());
+}
+
+#[tokio::test]
+async fn imagens_own_error_message_is_kept() {
+    let server = MockServer::start().await;
+    Mock::given(path(imagen_path()))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+            "code": 400, "message": "Image generation failed with the following error: aspect ratio not supported", "status": "INVALID_ARGUMENT",
+        }})))
+        .mount(&server)
+        .await;
+    let error = dispatcher(&server)
+        .generate(&image("imagen", json!({})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::ProviderError { status: 400, message } if message.contains("aspect ratio not supported")),
+        "{error:?}"
+    );
+}
+
+fn nano_reply() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]}, "finishReason": "STOP"}],
+    }))
+}
+
+#[tokio::test]
+async fn some_images_failing_is_reported_with_the_ones_made() {
+    let server = MockServer::start().await;
+    let generate = "/v1beta/models/gemini-3.1-flash-image:generateContent";
+    Mock::given(path(generate))
+        .respond_with(google_error(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(generate))
+        .respond_with(nano_reply())
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let error = dispatcher(&server)
+        .generate(&image("nano", json!({"n": 3, "aspect_ratio": "4:5"})))
+        .await
+        .unwrap_err();
+    let KalpaError::Partial {
+        response,
+        requested,
+        delivered,
+        ..
+    } = &error
+    else {
+        panic!("expected Partial, got {error:?}")
+    };
+    assert_eq!((*requested, *delivered, response.parts.len()), (3, 2, 2));
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    // More than a request may ask for is refused, not clamped.
+    let error = dispatcher(&server)
+        .generate(&image("nano", json!({"n": 11})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "n"),
+        "{error:?}"
+    );
+}

@@ -139,6 +139,12 @@ impl AimdLimiter {
         }
     }
 
+    /// [`Self::acquire`], giving up after `timeout` (`None`). Nothing is held
+    /// when it gives up.
+    pub async fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<Permit> {
+        tokio::time::timeout(timeout, self.acquire()).await.ok()
+    }
+
     /// Submit-time back-pressure (429/503/timeout): multiplicative decrease.
     pub fn on_submit_rejected(&self, _retry_after: Option<Duration>) {
         self.decrease();

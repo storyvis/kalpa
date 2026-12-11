@@ -134,32 +134,200 @@ fn image_to_video_endpoint(model_id: &str) -> String {
     }
 }
 
-/// The request's input image as fal takes it: its URL, or inline bytes as a
-/// `data:` URI (fal accepts both). `params.image_url` is the fallback.
-fn input_image(request: &GenerationRequest) -> Option<String> {
-    request
-        .parts
-        .iter()
-        .find_map(|p| match p {
-            Part::Image { url: Some(u), .. } => Some(u.clone()),
+/// The request's input images as fal takes them: each URL, or inline bytes
+/// as a `data:` URI (fal accepts both). `params.image_url` is the fallback.
+/// Input other than text and images is refused, not dropped.
+fn input_images(request: &GenerationRequest) -> KalpaResult<Vec<String>> {
+    let mut images = Vec::new();
+    for part in &request.parts {
+        match part {
+            Part::Text { .. } => {}
+            Part::Image { url: Some(u), .. } => images.push(u.clone()),
             Part::Image {
                 b64_data: Some(b64),
                 mime,
                 ..
-            } => Some(format!(
+            } => images.push(format!(
                 "data:{};base64,{b64}",
                 mime.as_deref().unwrap_or("image/png")
             )),
-            _ => None,
-        })
-        .or_else(|| {
-            request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("image_url"))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
+            Part::Image { .. } => {
+                return Err(KalpaError::unsupported("image", "an image part has neither a URL nor data", &[]))
+            }
+            Part::Video { .. } | Part::Audio { .. } | Part::Embedding { .. } => {
+                return Err(KalpaError::unsupported(
+                    "input",
+                    "fal takes text and image input here; video, audio and embedding parts are not sent",
+                    &["text", "image"],
+                ))
+            }
+        }
+    }
+    if images.is_empty() {
+        if let Some(url) = request
+            .params
+            .as_ref()
+            .and_then(|p| p.get("image_url"))
+            .and_then(|v| v.as_str())
+        {
+            images.push(url.to_string());
+        }
+    }
+    Ok(images)
+}
+
+/// fal image models that take several input images (`image_urls`); every
+/// other model takes one (`image_url`), and more than one is refused.
+const FAL_MULTI_IMAGE_MODELS: &[&str] = &[
+    "nano-banana",
+    "gemini-25-flash-image",
+    "gemini-3-pro-image",
+    "seedream",
+    "flux-2",
+    "qwen-image-edit-plus",
+    "kontext/multi",
+    "/multi",
+];
+
+fn takes_several_images(model_id: &str) -> bool {
+    FAL_MULTI_IMAGE_MODELS.iter().any(|m| model_id.contains(m))
+}
+
+/// fal's `image_size` presets, by aspect ratio.
+const FAL_SIZE_PRESETS: &[(&str, &str)] = &[
+    ("1:1", "square_hd"),
+    ("4:3", "landscape_4_3"),
+    ("3:4", "portrait_4_3"),
+    ("16:9", "landscape_16_9"),
+    ("9:16", "portrait_16_9"),
+];
+
+/// The ratios a size becomes for a fal video model's `aspect_ratio`.
+const FAL_VIDEO_RATIOS: &[&str] = &["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
+
+/// The model endpoint and the JSON body fal is sent for a request.
+///
+/// - Images: `size` (`WxH` → `{width, height}`, or a preset name),
+///   `aspect_ratio` (sent as is, plus the matching `image_size` preset when
+///   there is one), `n` → `num_images`, every input image (`image_urls` for
+///   a multi-image model; one `image_url` otherwise, more refused).
+/// - Video: `seconds` (or `duration`) → `duration`, `aspect_ratio` (or the
+///   ratio of `size`), `resolution` (or the short side of `size`),
+///   `negative_prompt`; one input image selects the image-to-video endpoint.
+///
+/// Each fal endpoint validates the fields it knows (a 422 with its reason);
+/// values outside what kalpa can map are refused before sending.
+fn fal_request(request: &GenerationRequest) -> KalpaResult<(String, serde_json::Value)> {
+    use crate::params::{self, str_param};
+    use serde_json::{json, Value};
+    let mut model_id = request.model.split().1.to_string();
+    let prompt = request.text_prompt()?;
+    let params = request.params.as_ref();
+    let images = input_images(request)?;
+    let mut body = json!({"prompt": prompt});
+    let mut set = |k: &str, v: Value| {
+        body[k] = v;
+    };
+
+    if model_id.contains("video") {
+        if images.len() > 1 {
+            return Err(KalpaError::unsupported(
+                "image",
+                format!(
+                    "{} input images sent; a fal video model starts from one",
+                    images.len()
+                ),
+                &[],
+            ));
+        }
+        params::count(params, 1)?;
+        if let Some(image_url) = images.into_iter().next() {
+            // A text-to-video endpoint ignores `image_url`: start from the
+            // image on the model's image-to-video sibling.
+            model_id = image_to_video_endpoint(&model_id);
+            set("image_url", image_url.into());
+        }
+        if let Some(seconds) = params::seconds(params)? {
+            set("duration", (seconds as i64).into());
+        }
+        let ratio = match str_param(params, &["aspect_ratio", "aspectRatio"])? {
+            Some(raw) => {
+                check_ratio(raw)?;
+                Some(raw.to_string())
+            }
+            None => params::aspect_ratio(params, FAL_VIDEO_RATIOS)?.map(String::from),
+        };
+        if let Some(ratio) = ratio {
+            set("aspect_ratio", ratio.into());
+        }
+        if let Some(res) = str_param(params, &["resolution"])? {
+            set("resolution", res.into());
+        } else if let Some(res) = params::resolution(
+            params,
+            &[("480p", 480), ("580p", 580), ("720p", 720), ("1080p", 1080)],
+        )? {
+            set("resolution", res.into());
+        }
+        if let Some(negative) = str_param(params, &["negative_prompt", "negativePrompt"])? {
+            set("negative_prompt", negative.into());
+        }
+    } else {
+        let n = params::count(params, u32::MAX)?;
+        set("num_images", n.into());
+        match images.len() {
+            0 => {}
+            1 if !takes_several_images(&model_id) => set("image_url", images[0].clone().into()),
+            _ if takes_several_images(&model_id) => set("image_urls", images.into()),
+            count => {
+                return Err(KalpaError::unsupported(
+                    "image",
+                    format!("{count} input images sent; {model_id} takes one"),
+                    &[],
+                ))
+            }
+        }
+        match str_param(params, &["size"])? {
+            Some(size) if !size.eq_ignore_ascii_case("auto") => {
+                set("image_size", fal_image_size(size))
+            }
+            _ => {
+                if let Some(raw) = str_param(params, &["aspect_ratio", "aspectRatio"])? {
+                    check_ratio(raw)?;
+                    let exact: Vec<&'static str> =
+                        FAL_SIZE_PRESETS.iter().map(|(r, _)| *r).collect();
+                    if let Ok(Some(ratio)) = params::aspect_ratio(params, &exact) {
+                        let preset = FAL_SIZE_PRESETS
+                            .iter()
+                            .find(|(r, _)| *r == ratio)
+                            .map(|(_, p)| *p);
+                        if let Some(preset) = preset {
+                            set("image_size", preset.into());
+                        }
+                    }
+                    set("aspect_ratio", raw.into());
+                }
+            }
+        }
+        if let Some(negative) = str_param(params, &["negative_prompt", "negativePrompt"])? {
+            set("negative_prompt", negative.into());
+        }
+    }
+    Ok((model_id, body))
+}
+
+/// A ratio string fal can be sent: `W:H`.
+fn check_ratio(raw: &str) -> KalpaResult<()> {
+    let ok = raw
+        .split_once(':')
+        .and_then(|(w, h)| Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?)))
+        .is_some_and(|(w, h)| w > 0.0 && h > 0.0);
+    ok.then_some(()).ok_or_else(|| {
+        KalpaError::unsupported(
+            "aspect_ratio",
+            format!("`{raw}` is not a ratio like 16:9"),
+            &[],
+        )
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -570,7 +738,7 @@ impl ImageGenerationProvider for FalAIProvider {
         let fal_request = FalAITextToImageRequest {
             prompt: request.prompt.clone(),
             image_size: request.size.as_deref().map(fal_image_size),
-            num_images: Some(1),
+            num_images: Some(request.n.unwrap_or(1).min(i32::MAX as u32) as i32),
             image_url: None,
         };
 
@@ -729,50 +897,7 @@ impl GenerationProvider for FalAIProvider {
     }
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
-        let model_id = request.model.split().1.to_string();
-        let prompt = request.text_prompt()?;
-        let duration = request
-            .params
-            .as_ref()
-            .and_then(|p| p.get("duration"))
-            .and_then(|v| v.as_i64())
-            .map(|d| d as i32);
-
-        // Branch on modality: video models take a video request body; an input
-        // image (URL or inline) selects image-to-video, or for an image model
-        // is the image an edit works from.
-        let image_url = input_image(request);
-        let mut model_id = model_id;
-        let body = if model_id.contains("video") {
-            if image_url.is_some() {
-                // A text-to-video endpoint ignores `image_url`: start from the
-                // image on the model's image-to-video sibling.
-                model_id = image_to_video_endpoint(&model_id);
-            }
-            match image_url {
-                Some(image_url) => serde_json::to_value(FalAIImageToVideoRequest {
-                    image_url,
-                    prompt,
-                    duration,
-                })?,
-                None => serde_json::to_value(FalAITextToVideoRequest { prompt, duration })?,
-            }
-        } else {
-            let image_size = request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("size"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(fal_image_size);
-            serde_json::to_value(FalAITextToImageRequest {
-                prompt,
-                image_size,
-                num_images: Some(1),
-                image_url,
-            })?
-        };
-
+        let (model_id, body) = fal_request(request)?;
         let submit = self.submit_direct(&model_id, &body).await?;
         Ok(SubmitOutcome::Async(JobHandle {
             provider_request_id: submit.request_id,
@@ -806,7 +931,9 @@ impl GenerationProvider for FalAIProvider {
                 position: queue_position,
             }),
             FalQueueStatus::InProgress { .. } => Ok(PollStatus::InProgress),
-            FalQueueStatus::Failed { error, .. } => Ok(PollStatus::Failed(error)),
+            FalQueueStatus::Failed { error, .. } => {
+                Ok(PollStatus::Failed(fal_failure(422, &error)))
+            }
             FalQueueStatus::Completed { .. } => {
                 let response_url =
                     handle
@@ -816,7 +943,19 @@ impl GenerationProvider for FalAIProvider {
                             status: 500,
                             message: "fal job handle missing response_url".into(),
                         })?;
-                let result_json = self.queue_result_by_url(response_url).await?;
+                // The job ran; a refusal of its result (a 4xx such as 422 for
+                // invalid input or a content check) is how it failed, and is
+                // final. A 5xx or a dropped connection is the dispatcher's to
+                // retry: fetching a result is safe to repeat.
+                let result_json = match self.queue_result_by_url(response_url).await {
+                    Ok(json) => json,
+                    Err(KalpaError::ProviderError { status, message })
+                        if (400..500).contains(&status) && status != 429 =>
+                    {
+                        return Ok(PollStatus::Failed(fal_failure(status, &message)));
+                    }
+                    Err(error) => return Err(error),
+                };
                 // Parse generically: image responses carry `images[]`; video
                 // responses carry `video` or `videos[]`.
                 let mut parts = Vec::new();
@@ -851,6 +990,23 @@ impl GenerationProvider for FalAIProvider {
             }
         }
     }
+}
+
+/// A fal job failure, classified from its status and wording.
+fn fal_failure(status: u16, message: &str) -> crate::provider::JobFailure {
+    use crate::provider::{FailureKind, JobFailure};
+    let lower = message.to_ascii_lowercase();
+    let kind = if ["content_policy", "content policy", "nsfw", "safety"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        FailureKind::ContentPolicy
+    } else if matches!(status, 400 | 422) {
+        FailureKind::InvalidArgument
+    } else {
+        FailureKind::Unknown
+    };
+    JobFailure::new(kind, message)
 }
 
 fn validate_model_path(model: &str) -> KalpaResult<()> {
@@ -937,17 +1093,149 @@ mod security_tests {
             mime: Some("image/jpeg".into()),
         });
         assert_eq!(
-            input_image(&request).as_deref(),
-            Some("data:image/jpeg;base64,AAAA")
+            input_images(&request).unwrap(),
+            vec!["data:image/jpeg;base64,AAAA"]
         );
         let mut by_url = GenerationRequest::prompt("m", "go");
         by_url
             .parts
             .push(Part::image_url("https://example.com/a.png"));
         assert_eq!(
-            input_image(&by_url).as_deref(),
-            Some("https://example.com/a.png")
+            input_images(&by_url).unwrap(),
+            vec!["https://example.com/a.png"]
         );
-        assert_eq!(input_image(&GenerationRequest::prompt("m", "go")), None);
+        assert!(input_images(&GenerationRequest::prompt("m", "go"))
+            .unwrap()
+            .is_empty());
+    }
+
+    fn with(model: &str, params: serde_json::Value, images: usize) -> GenerationRequest {
+        let mut request = GenerationRequest::prompt(model, "go");
+        request.params = Some(params);
+        for i in 0..images {
+            request
+                .parts
+                .push(Part::image_url(format!("https://example.com/{i}.png")));
+        }
+        request
+    }
+
+    fn refused_param(result: KalpaResult<(String, serde_json::Value)>) -> String {
+        match result {
+            Err(KalpaError::UnsupportedParameter { param, .. }) => param,
+            other => panic!("expected UnsupportedParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_requests_send_n_every_reference_and_the_ratio() {
+        use serde_json::json;
+        // `n` is fal's `num_images`; a ratio becomes its preset and is sent too.
+        let (model, body) = fal_request(&with(
+            "fal-ai/flux/dev",
+            json!({"n": 3, "aspect_ratio": "16:9"}),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(model, "fal-ai/flux/dev");
+        assert_eq!(
+            body,
+            json!({"prompt": "go", "num_images": 3, "image_size": "landscape_16_9", "aspect_ratio": "16:9"})
+        );
+        // OpenRouter's image_config is read the same way.
+        let (_, body) = fal_request(&with(
+            "fal-ai/flux/dev",
+            json!({"image_config": {"aspect_ratio": "9:16"}}),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(body["image_size"], "portrait_16_9");
+        // A multi-image model gets every reference image.
+        let (_, body) = fal_request(&with("fal-ai/nano-banana/edit", json!({}), 3)).unwrap();
+        assert_eq!(
+            body["image_urls"],
+            json!([
+                "https://example.com/0.png",
+                "https://example.com/1.png",
+                "https://example.com/2.png"
+            ])
+        );
+        assert!(body.get("image_url").is_none());
+        // A single-image model gets its one; more are refused, not dropped.
+        let (_, body) = fal_request(&with("fal-ai/flux/dev/image-to-image", json!({}), 1)).unwrap();
+        assert_eq!(body["image_url"], "https://example.com/0.png");
+        assert_eq!(
+            refused_param(fal_request(&with(
+                "fal-ai/flux/dev/image-to-image",
+                json!({}),
+                2
+            ))),
+            "image"
+        );
+        // Audio input is refused.
+        let mut audio = GenerationRequest::prompt("fal-ai/flux/dev", "go");
+        audio.parts.push(Part::Audio {
+            url: Some("https://a/b.wav".into()),
+            b64_data: None,
+            mime: None,
+        });
+        assert_eq!(refused_param(fal_request(&audio)), "input");
+        assert_eq!(
+            refused_param(fal_request(&with("fal-ai/flux/dev", json!({"n": 0}), 0))),
+            "n"
+        );
+    }
+
+    #[test]
+    fn video_requests_map_seconds_ratio_and_resolution() {
+        use serde_json::json;
+        // `seconds` is what OpenAI-shaped callers send; fal calls it `duration`.
+        let (model, body) = fal_request(&with(
+            "fal-ai/kling-video/v2.1/master/text-to-video",
+            json!({"seconds": "5", "size": "1280x720", "negative_prompt": "blur"}),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(model, "fal-ai/kling-video/v2.1/master/text-to-video");
+        assert_eq!(
+            body,
+            json!({"prompt": "go", "duration": 5, "aspect_ratio": "16:9", "resolution": "720p", "negative_prompt": "blur"})
+        );
+        let (model, body) = fal_request(&with(
+            "fal-ai/kling-video/v2.1/master/text-to-video",
+            json!({"duration": 10, "aspect_ratio": "9:16"}),
+            1,
+        ))
+        .unwrap();
+        assert_eq!(model, "fal-ai/kling-video/v2.1/master/image-to-video");
+        assert_eq!(body["duration"], 10);
+        assert_eq!(body["aspect_ratio"], "9:16");
+        assert_eq!(body["image_url"], "https://example.com/0.png");
+        // A size whose ratio is not one a video comes in is refused.
+        assert_eq!(
+            refused_param(fal_request(&with(
+                "fal-ai/minimax/video-01",
+                json!({"size": "1000x700"}),
+                0
+            ))),
+            "size"
+        );
+        assert_eq!(
+            refused_param(fal_request(&with("fal-ai/minimax/video-01", json!({}), 2))),
+            "image"
+        );
+    }
+
+    #[test]
+    fn a_refused_result_is_a_classified_failure() {
+        use crate::provider::FailureKind;
+        assert_eq!(
+            fal_failure(422, "prompt: content_policy_violation").kind,
+            FailureKind::ContentPolicy
+        );
+        assert_eq!(
+            fal_failure(422, "image_size: bad").kind,
+            FailureKind::InvalidArgument
+        );
     }
 }

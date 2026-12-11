@@ -1,8 +1,17 @@
 //! Generation dispatcher: resolve a model ref → AIMD-gate → drive the provider
 //! lifecycle (sync inline, or async submit→poll) → return a unified response.
 //!
-//! M1 uses a single global limiter; M3 swaps in a per-binding `LimiterRegistry`
-//! nested under a per-provider parent (the `generate` flow is unchanged).
+//! Admission is two-level: a per-binding limiter nested under a per-provider
+//! parent (the account ceiling). A synchronous call holds both for its whole
+//! life. An accepted async job holds its binding permit while it is polled,
+//! but gives the provider permit back the moment the provider accepts it, so
+//! a long video cannot hold the account's capacity away from short calls.
+//!
+//! Once a provider has accepted a job, a failure to deliver its result is
+//! [`KalpaError::AfterAcceptance`], carrying the job, never a plain error a
+//! caller might answer by submitting (and paying for) the work again. See
+//! [`Dispatcher::generate_with`], [`Dispatcher::resume`] and
+//! [`Dispatcher::cancel`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,12 +23,28 @@ use crate::generation::{
     GenerationRequest, GenerationResponse, ModelRef, SpeechRequest, TranscriptionRequest,
 };
 use crate::provider::{
-    CancelOnDrop, GenerationProvider, PollStatus, SpeechProvider, SubmitOutcome,
-    TranscriptionProvider,
+    AcceptedJob, CancelOnDrop, FailureKind, GenerationProvider, PollStatus, SpeechProvider,
+    SubmitOutcome, TranscriptionProvider,
 };
-use crate::ratelimit::{AimdLimiter, LimiterRegistry};
-use crate::registry::Registry;
+use crate::ratelimit::{AimdLimiter, LimiterRegistry, Permit};
+use crate::registry::{Binding, Registry};
 use crate::retry::{is_rate_limit_rejection, retry_if, RetryConfig};
+
+/// A finished generation and where it ran.
+#[derive(Debug, Clone)]
+pub struct GenerationOutput {
+    /// The result.
+    pub response: GenerationResponse,
+    /// The provider that ran it (the dispatcher's provider key).
+    pub provider: String,
+    /// The provider-specific model slug it ran on.
+    pub provider_slug: String,
+    /// The binding's region, when it has one.
+    pub region: Option<String>,
+    /// The provider's id for the work (fal request id, Vertex operation
+    /// name, Gemini interaction id), when it gave one: for audit.
+    pub provider_request_id: Option<String>,
+}
 
 /// Routes generation requests to providers, gated by per-binding AIMD limiters
 /// (each nested under a per-provider parent ceiling).
@@ -32,7 +57,16 @@ pub struct Dispatcher {
     poll_interval: Duration,
     generation_timeout: Duration,
     retry: RetryConfig,
+    acquire_timeout: Option<Duration>,
+    poll_failure_budget: u32,
+    cancel_abandoned_jobs: bool,
 }
+
+/// How long [`Dispatcher::cancel`] waits for the provider.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest wait between polls after failed polls.
+const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
 
 impl Dispatcher {
     /// Build a dispatcher from a registry, provider instances (keyed by provider
@@ -51,6 +85,9 @@ impl Dispatcher {
             poll_interval: Duration::from_secs(2),
             generation_timeout: Duration::from_secs(900),
             retry: RetryConfig::default(),
+            acquire_timeout: None,
+            poll_failure_budget: 8,
+            cancel_abandoned_jobs: true,
         }
     }
 
@@ -81,6 +118,35 @@ impl Dispatcher {
     /// Override the overall generation deadline (including admission and polling).
     pub fn with_generation_timeout(mut self, timeout: Duration) -> Self {
         self.generation_timeout = timeout;
+        self
+    }
+
+    /// Bound how long a call waits for admission (binding and provider
+    /// permits together). When it passes, the call fails with
+    /// [`KalpaError::AdmissionTimeout`] having sent nothing, so the caller
+    /// can try another binding instead of queueing. Unbounded by default
+    /// (within the generation deadline).
+    pub fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = Some(timeout);
+        self
+    }
+
+    /// How many failed polls in a row (5xx, a dropped connection, a
+    /// timeout) an accepted job survives before the dispatcher gives up
+    /// with [`KalpaError::AfterAcceptance`]. They back off from the poll
+    /// interval to 30 s. A rate-limited poll does not count; it waits as
+    /// long as the deadline allows. Default 8.
+    pub fn with_poll_failure_budget(mut self, failures: u32) -> Self {
+        self.poll_failure_budget = failures;
+        self
+    }
+
+    /// Whether a job the dispatcher stops waiting for (deadline, polling
+    /// given up, caller gone) is cancelled at the provider, best effort.
+    /// Default true. Turn it off when the caller persists jobs (see
+    /// [`Self::generate_with`]) and resumes them with [`Self::resume`].
+    pub fn with_cancel_abandoned_jobs(mut self, cancel: bool) -> Self {
+        self.cancel_abandoned_jobs = cancel;
         self
     }
 
@@ -141,105 +207,288 @@ impl Dispatcher {
         .await
     }
 
-    /// Resolve, gate, and run a single generation to a terminal result.
-    pub async fn generate(&self, request: &GenerationRequest) -> KalpaResult<GenerationResponse> {
-        tokio::time::timeout(self.generation_timeout, self.generate_inner(request))
+    /// Wait for one permit, within what is left of the acquire timeout.
+    async fn acquire(
+        &self,
+        limiter: &Arc<AimdLimiter>,
+        binding: &Binding,
+        started: Instant,
+    ) -> KalpaResult<Permit> {
+        let Some(limit) = self.acquire_timeout else {
+            return Ok(limiter.acquire().await);
+        };
+        limiter
+            .acquire_timeout(limit.saturating_sub(started.elapsed()))
             .await
-            .map_err(|_| KalpaError::ProviderError {
-                status: 504,
-                message: "Generation deadline exceeded".into(),
-            })?
+            .ok_or_else(|| KalpaError::AdmissionTimeout {
+                provider: binding.provider.clone(),
+                provider_slug: binding.provider_slug.clone(),
+                waited: started.elapsed(),
+            })
     }
 
-    async fn generate_inner(&self, request: &GenerationRequest) -> KalpaResult<GenerationResponse> {
+    /// Binding capacity first, then the provider's: so one busy binding
+    /// cannot reserve every provider permit while queued.
+    async fn admit(
+        &self,
+        binding: &Binding,
+    ) -> KalpaResult<(Arc<AimdLimiter>, Arc<AimdLimiter>, Permit, Permit)> {
+        let (parent, limiter) = self.limiters.limiter_for(
+            &binding.provider,
+            &binding.provider_slug,
+            binding.region.as_deref(),
+        );
+        let started = Instant::now();
+        let permit = self.acquire(&limiter, binding, started).await?;
+        let parent_permit = self.acquire(&parent, binding, started).await?;
+        Ok((parent, limiter, permit, parent_permit))
+    }
+
+    /// Resolve, gate, and run a single generation to a terminal result.
+    pub async fn generate(&self, request: &GenerationRequest) -> KalpaResult<GenerationResponse> {
+        self.generate_with(request, |_| {})
+            .await
+            .map(|output| output.response)
+    }
+
+    /// [`Self::generate`], with where it ran and the provider's id for it,
+    /// and `on_accepted` called the moment an async provider accepts the job
+    /// (before any polling), so the caller can persist the [`AcceptedJob`]
+    /// and later [`Self::resume`] or [`Self::cancel`] it. Not called for
+    /// work a provider finishes synchronously.
+    pub async fn generate_with<F>(
+        &self,
+        request: &GenerationRequest,
+        on_accepted: F,
+    ) -> KalpaResult<GenerationOutput>
+    where
+        F: FnOnce(&AcceptedJob) + Send,
+    {
+        let accepted = std::sync::Mutex::new(None);
+        let result = tokio::time::timeout(
+            self.generation_timeout,
+            self.generate_inner(request, &accepted, on_accepted),
+        )
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                let job = accepted.lock().unwrap_or_else(|e| e.into_inner()).take();
+                Err(self.deadline_error(job, "Generation deadline exceeded"))
+            }
+        }
+    }
+
+    /// A deadline that passed: after acceptance, the job is the answer.
+    fn deadline_error(&self, job: Option<AcceptedJob>, what: &str) -> KalpaError {
+        let timeout = KalpaError::ProviderError {
+            status: 504,
+            message: what.into(),
+        };
+        match job {
+            Some(job) => KalpaError::AfterAcceptance {
+                job: Box::new(job),
+                cancel_requested: self.cancel_abandoned_jobs,
+                source: Box::new(timeout),
+            },
+            None => timeout,
+        }
+    }
+
+    async fn generate_inner<F>(
+        &self,
+        request: &GenerationRequest,
+        accepted: &std::sync::Mutex<Option<AcceptedJob>>,
+        on_accepted: F,
+    ) -> KalpaResult<GenerationOutput>
+    where
+        F: FnOnce(&AcceptedJob) + Send,
+    {
         let resolved = self.registry.resolve(&request.model)?;
-        let provider = self
-            .providers
-            .get(&resolved.binding.provider)
-            .ok_or_else(|| {
-                KalpaError::Config(format!(
-                    "No provider instance for '{}'",
-                    resolved.binding.provider
-                ))
-            })?;
+        let bound = &resolved.binding;
+        let provider = self.providers.get(&bound.provider).ok_or_else(|| {
+            KalpaError::Config(format!("No provider instance for '{}'", bound.provider))
+        })?;
 
         // Pass the provider-specific slug down as the model id.
         let mut preq = request.clone();
-        preq.model = ModelRef(resolved.binding.provider_slug.clone());
+        preq.model = ModelRef(bound.provider_slug.clone());
 
-        // Both binding and provider account permits span the whole lifecycle;
-        // completions and submit-time back-pressure adapt both ceilings.
-        let (parent, binding) = self.limiters.limiter_for(
-            &resolved.binding.provider,
-            &resolved.binding.provider_slug,
-            resolved.binding.region.as_deref(),
-        );
-        // Wait for binding capacity before taking shared account capacity, so
-        // one busy binding cannot reserve every provider permit while queued.
-        let permit = binding.acquire().await;
-        let parent_permit = parent.acquire().await;
+        let (parent, binding, permit, parent_permit) = self.admit(bound).await?;
         let start = Instant::now();
 
-        let outcome = match self
+        let output = |response, provider_request_id| GenerationOutput {
+            response,
+            provider: bound.provider.clone(),
+            provider_slug: bound.provider_slug.clone(),
+            region: bound.region.clone(),
+            provider_request_id,
+        };
+        let outcome = self
             .submit_with_retry(&parent, &binding, || provider.submit(&preq))
             .await
-        {
-            Ok(o) => o,
-            Err(e) => return Err(e),
-        };
+            .map_err(|error| on_binding(error, bound))?;
 
         match outcome {
-            SubmitOutcome::Sync(resp) => {
+            SubmitOutcome::Sync(response) => {
                 parent.on_completed(&parent_permit, start.elapsed());
                 binding.on_completed(&permit, start.elapsed());
-                Ok(resp)
+                Ok(output(response, None))
+            }
+            SubmitOutcome::SyncWithId {
+                response,
+                provider_request_id,
+            } => {
+                parent.on_completed(&parent_permit, start.elapsed());
+                binding.on_completed(&permit, start.elapsed());
+                Ok(output(response, Some(provider_request_id)))
             }
             SubmitOutcome::Async(handle) => {
-                let mut cancellation = CancelOnDrop {
-                    provider: Arc::clone(provider),
-                    handle: Some(handle.clone()),
+                // Accepted: the account slot is free for other work while
+                // this job is polled; its binding slot stays held.
+                drop(parent_permit);
+                let job = AcceptedJob {
+                    provider: bound.provider.clone(),
+                    provider_slug: bound.provider_slug.clone(),
+                    region: bound.region.clone(),
+                    handle,
                 };
-                let mut poll_backoff = self.poll_interval;
-                loop {
-                    let status = match provider.poll(&handle).await {
-                        Ok(status) => {
-                            poll_backoff = self.poll_interval;
-                            status
-                        }
-                        Err(error) if capacity_error(&error) => {
-                            tokio::time::sleep(poll_backoff).await;
-                            poll_backoff =
-                                poll_backoff.saturating_mul(2).min(Duration::from_secs(30));
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    match status {
-                        PollStatus::InQueue { position } => {
-                            binding.observe_queue(position, start.elapsed());
-                            tokio::time::sleep(self.poll_interval).await;
-                        }
-                        PollStatus::InProgress => {
-                            tokio::time::sleep(self.poll_interval).await;
-                        }
-                        PollStatus::Completed(resp) => {
-                            cancellation.handle = None;
-                            parent.on_completed(&parent_permit, start.elapsed());
-                            binding.on_completed(&permit, start.elapsed());
-                            return Ok(resp);
-                        }
-                        PollStatus::Failed(_) => {
-                            cancellation.handle = None;
-                            binding.on_failed(false);
-                            return Err(KalpaError::ProviderError {
-                                status: 500,
-                                message: "Provider generation failed".into(),
-                            });
-                        }
-                    }
-                }
+                *accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
+                on_accepted(&job);
+                let response = self.drive(provider, &job, &binding, &permit, start).await?;
+                Ok(output(response, Some(job.handle.provider_request_id)))
             }
         }
+    }
+
+    /// Poll an accepted job to its end. Failed polls that may pass (5xx, a
+    /// dropped connection, a timeout) are tried again with backoff, within
+    /// [`Self::with_poll_failure_budget`]; rate-limited polls wait without
+    /// limit (the deadline bounds them). A provider-reported failure is its
+    /// classified error; anything else is [`KalpaError::AfterAcceptance`].
+    async fn drive(
+        &self,
+        provider: &Arc<dyn GenerationProvider>,
+        job: &AcceptedJob,
+        binding: &Arc<AimdLimiter>,
+        permit: &Permit,
+        start: Instant,
+    ) -> KalpaResult<GenerationResponse> {
+        let mut cancellation = CancelOnDrop {
+            provider: Arc::clone(provider),
+            handle: self.cancel_abandoned_jobs.then(|| job.handle.clone()),
+        };
+        let mut backoff = self.poll_interval;
+        let mut failures = 0u32;
+        loop {
+            let wait = match provider.poll(&job.handle).await {
+                Ok(PollStatus::InQueue { position }) => {
+                    binding.observe_queue(position, start.elapsed());
+                    (failures, backoff) = (0, self.poll_interval);
+                    self.poll_interval
+                }
+                Ok(PollStatus::InProgress) => {
+                    (failures, backoff) = (0, self.poll_interval);
+                    self.poll_interval
+                }
+                Ok(PollStatus::Completed(mut response)) => {
+                    cancellation.handle = None;
+                    if response.model.is_empty() {
+                        response.model = job.provider_slug.clone();
+                    }
+                    binding.on_completed(permit, start.elapsed());
+                    return Ok(response);
+                }
+                Ok(PollStatus::Failed(failure)) => {
+                    cancellation.handle = None;
+                    binding.on_failed(failure.kind == FailureKind::ResourceExhausted);
+                    return Err(failure.into_error(&job.provider));
+                }
+                Err(error) if capacity_error(&error) => {
+                    let wait = error.retry_after().unwrap_or(backoff).max(backoff);
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                    wait.min(MAX_POLL_BACKOFF)
+                }
+                Err(error)
+                    if transient_poll_error(&error) && failures < self.poll_failure_budget =>
+                {
+                    failures += 1;
+                    tracing::warn!(
+                        failures,
+                        budget = self.poll_failure_budget,
+                        "poll of an accepted job failed; trying again"
+                    );
+                    let wait = backoff;
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                    wait
+                }
+                Err(error) => {
+                    // The cancellation stays armed: on drop it cancels the
+                    // job when the dispatcher is set to.
+                    return Err(KalpaError::AfterAcceptance {
+                        job: Box::new(job.clone()),
+                        cancel_requested: self.cancel_abandoned_jobs,
+                        source: Box::new(error),
+                    });
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Resume polling a job a provider accepted earlier (from
+    /// [`Self::generate_with`]'s `on_accepted`, or a
+    /// [`KalpaError::AfterAcceptance`]), without submitting anything. Takes
+    /// the binding's permit, not the provider's, and runs within the
+    /// generation deadline.
+    pub async fn resume(&self, job: &AcceptedJob) -> KalpaResult<GenerationOutput> {
+        let provider = self.providers.get(&job.provider).ok_or_else(|| {
+            KalpaError::Config(format!("No provider instance for '{}'", job.provider))
+        })?;
+        let bound = Binding {
+            provider: job.provider.clone(),
+            provider_slug: job.provider_slug.clone(),
+            region: job.region.clone(),
+            async_only: true,
+            priority: 0,
+        };
+        let run = async {
+            let (_, binding) =
+                self.limiters
+                    .limiter_for(&job.provider, &job.provider_slug, job.region.as_deref());
+            let permit = self.acquire(&binding, &bound, Instant::now()).await?;
+            let response = self
+                .drive(provider, job, &binding, &permit, Instant::now())
+                .await?;
+            Ok(GenerationOutput {
+                response,
+                provider: job.provider.clone(),
+                provider_slug: job.provider_slug.clone(),
+                region: job.region.clone(),
+                provider_request_id: Some(job.handle.provider_request_id.clone()),
+            })
+        };
+        tokio::time::timeout(self.generation_timeout, run)
+            .await
+            .unwrap_or_else(|_| {
+                Err(self.deadline_error(Some(job.clone()), "Generation deadline exceeded"))
+            })
+    }
+
+    /// Ask the provider to stop an accepted job. An error says the provider
+    /// refused, cannot cancel, or did not answer within 10 s; success means
+    /// the provider took the request (a job already rendering may still
+    /// finish, and be billed).
+    pub async fn cancel(&self, job: &AcceptedJob) -> KalpaResult<()> {
+        let provider = self.providers.get(&job.provider).ok_or_else(|| {
+            KalpaError::Config(format!("No provider instance for '{}'", job.provider))
+        })?;
+        tokio::time::timeout(CANCEL_TIMEOUT, provider.cancel(&job.handle))
+            .await
+            .map_err(|_| KalpaError::ProviderError {
+                status: 504,
+                message: format!("{}: cancelling the job timed out", job.provider),
+            })?
     }
 
     /// Text-to-speech, AIMD-gated like `generate` (synchronous provider).
@@ -262,27 +511,14 @@ impl Dispatcher {
         let mut req = request.clone();
         req.model = ModelRef(resolved.binding.provider_slug.clone());
 
-        let (parent, binding) = self.limiters.limiter_for(
-            &resolved.binding.provider,
-            &resolved.binding.provider_slug,
-            resolved.binding.region.as_deref(),
-        );
-        // Wait for binding capacity before taking shared account capacity, so
-        // one busy binding cannot reserve every provider permit while queued.
-        let permit = binding.acquire().await;
-        let parent_permit = parent.acquire().await;
+        let (parent, binding, permit, parent_permit) = self.admit(&resolved.binding).await?;
         let start = Instant::now();
-        match self
+        let resp = self
             .submit_with_retry(&parent, &binding, || provider.synthesize(&req))
-            .await
-        {
-            Ok(resp) => {
-                parent.on_completed(&parent_permit, start.elapsed());
-                binding.on_completed(&permit, start.elapsed());
-                Ok(resp)
-            }
-            Err(e) => Err(e),
-        }
+            .await?;
+        parent.on_completed(&parent_permit, start.elapsed());
+        binding.on_completed(&permit, start.elapsed());
+        Ok(resp)
     }
 
     /// Speech-to-text transcription, AIMD-gated.
@@ -314,27 +550,36 @@ impl Dispatcher {
         let mut req = request.clone();
         req.model = ModelRef(resolved.binding.provider_slug.clone());
 
-        let (parent, binding) = self.limiters.limiter_for(
-            &resolved.binding.provider,
-            &resolved.binding.provider_slug,
-            resolved.binding.region.as_deref(),
-        );
-        // Wait for binding capacity before taking shared account capacity, so
-        // one busy binding cannot reserve every provider permit while queued.
-        let permit = binding.acquire().await;
-        let parent_permit = parent.acquire().await;
+        let (parent, binding, permit, parent_permit) = self.admit(&resolved.binding).await?;
         let start = Instant::now();
-        match self
+        let resp = self
             .submit_with_retry(&parent, &binding, || provider.transcribe(&req))
-            .await
-        {
-            Ok(resp) => {
-                parent.on_completed(&parent_permit, start.elapsed());
-                binding.on_completed(&permit, start.elapsed());
-                Ok(resp)
+            .await?;
+        parent.on_completed(&parent_permit, start.elapsed());
+        binding.on_completed(&permit, start.elapsed());
+        Ok(resp)
+    }
+}
+
+/// A provider's post-acceptance error, with the binding filled in (the
+/// provider knows its slug, not the dispatcher's key or region).
+fn on_binding(error: KalpaError, bound: &Binding) -> KalpaError {
+    match error {
+        KalpaError::AfterAcceptance {
+            mut job,
+            cancel_requested,
+            source,
+        } => {
+            job.provider = bound.provider.clone();
+            job.provider_slug = bound.provider_slug.clone();
+            job.region = bound.region.clone();
+            KalpaError::AfterAcceptance {
+                job,
+                cancel_requested,
+                source,
             }
-            Err(e) => Err(e),
         }
+        other => other,
     }
 }
 
@@ -347,6 +592,18 @@ fn capacity_error(error: &KalpaError) -> bool {
                 ..
             }
     ) || matches!(error, KalpaError::Http(error) if error.is_timeout())
+}
+
+/// A failed poll that may pass: reading a job's state is safe to repeat.
+fn transient_poll_error(error: &KalpaError) -> bool {
+    matches!(
+        error,
+        KalpaError::Http(_)
+            | KalpaError::ProviderError {
+                status: 408 | 500 | 502 | 503 | 504,
+                ..
+            }
+    )
 }
 
 #[cfg(test)]
@@ -522,10 +779,28 @@ mod tests {
             .generate(&GenerationRequest::prompt("flux-dev", "test"))
             .await
             .unwrap_err();
+        // The job was accepted: the deadline is not a plain failure a caller
+        // could answer by submitting again.
+        let KalpaError::AfterAcceptance {
+            job,
+            cancel_requested,
+            source,
+        } = &error
+        else {
+            panic!("expected AfterAcceptance, got {error:?}")
+        };
+        assert_eq!(job.handle.provider_request_id, "test");
+        assert_eq!(
+            (job.provider.as_str(), job.provider_slug.as_str()),
+            ("fal", "fal-ai/flux/dev")
+        );
+        assert!(*cancel_requested);
         assert!(matches!(
-            error,
+            **source,
             KalpaError::ProviderError { status: 504, .. }
         ));
+        assert!(!error.is_safe_to_resubmit());
+        assert_eq!(error.status(), Some(504));
         tokio::time::timeout(Duration::from_secs(1), provider.cancelled.notified())
             .await
             .unwrap();
@@ -749,5 +1024,403 @@ mod tests {
         for slug in ["tts-1", "whisper-1"] {
             assert_eq!(limiters.limiter_for("openai", slug, None).1.in_flight(), 0);
         }
+    }
+
+    // ── accepted jobs: classified failures, polling robustness, resume, cancel ──
+
+    use crate::provider::{AcceptedJob, FailureKind, JobFailure};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// An async provider whose polls follow a script (then stay in progress).
+    #[derive(Default)]
+    struct Scripted {
+        script: std::sync::Mutex<std::collections::VecDeque<KalpaResult<PollStatus>>>,
+        submits: AtomicUsize,
+        polls: AtomicUsize,
+        cancels: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(script: Vec<KalpaResult<PollStatus>>) -> Arc<Self> {
+            let s = Self::default();
+            *s.script.lock().unwrap() = script.into();
+            Arc::new(s)
+        }
+    }
+
+    fn done() -> KalpaResult<PollStatus> {
+        Ok(PollStatus::Completed(GenerationResponse {
+            model: String::new(),
+            parts: vec![Part::image_url("https://example/out.png")],
+            usage: None,
+        }))
+    }
+
+    fn failed(status: u16) -> KalpaResult<PollStatus> {
+        Err(KalpaError::ProviderError {
+            status,
+            message: "poll failed".into(),
+        })
+    }
+
+    #[async_trait]
+    impl GenerationProvider for Scripted {
+        fn name(&self) -> &str {
+            "fal"
+        }
+        async fn submit(&self, _: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
+            self.submits.fetch_add(1, SeqCst);
+            Ok(SubmitOutcome::Async(JobHandle {
+                provider_request_id: "req-1".into(),
+                poll_url: Some("https://queue.example/req-1/status".into()),
+                response_url: None,
+            }))
+        }
+        async fn poll(&self, _: &JobHandle) -> KalpaResult<PollStatus> {
+            self.polls.fetch_add(1, SeqCst);
+            self.script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(PollStatus::InProgress))
+        }
+        async fn cancel(&self, _: &JobHandle) -> KalpaResult<()> {
+            self.cancels.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    fn scripted(provider: Arc<Scripted>) -> Dispatcher {
+        let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
+        providers.insert("fal".into(), provider);
+        Dispatcher::new(
+            Registry::with_defaults(),
+            providers,
+            Arc::new(LimiterRegistry::new(AimdConfig::default(), Map::new())),
+        )
+        .with_poll_interval(Duration::from_millis(10))
+    }
+
+    async fn cancels_settle(provider: &Scripted) -> usize {
+        // A cancellation is spawned when the job is dropped.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        provider.cancels.load(SeqCst)
+    }
+
+    #[tokio::test]
+    async fn transient_poll_failures_are_retried_without_resubmitting() {
+        let provider = Scripted::new(vec![failed(500), failed(502), failed(504), done()]);
+        let output = scripted(provider.clone())
+            .generate_with(&GenerationRequest::prompt("flux-dev", "a cat"), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            output.response.image_urls(),
+            vec!["https://example/out.png"]
+        );
+        assert_eq!(output.provider_request_id.as_deref(), Some("req-1"));
+        assert_eq!(output.response.model, "fal-ai/flux/dev");
+        assert_eq!(provider.submits.load(SeqCst), 1);
+        assert_eq!(provider.polls.load(SeqCst), 4);
+        assert_eq!(cancels_settle(&provider).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_poll_budget_spent_is_after_acceptance_never_a_resubmit() {
+        for cancel in [true, false] {
+            let provider = Scripted::new(vec![failed(500), failed(500), failed(500)]);
+            let error = scripted(provider.clone())
+                .with_poll_failure_budget(2)
+                .with_cancel_abandoned_jobs(cancel)
+                .generate(&GenerationRequest::prompt("flux-dev", "a cat"))
+                .await
+                .unwrap_err();
+            let KalpaError::AfterAcceptance {
+                job,
+                cancel_requested,
+                source,
+            } = &error
+            else {
+                panic!("expected AfterAcceptance, got {error:?}")
+            };
+            assert_eq!(job.handle.provider_request_id, "req-1");
+            assert_eq!(*cancel_requested, cancel);
+            assert!(matches!(
+                **source,
+                KalpaError::ProviderError { status: 500, .. }
+            ));
+            assert!(!error.is_safe_to_resubmit());
+            assert!(!crate::retry::is_retryable(&error));
+            assert!(error.to_string().contains("do not resubmit"), "{error}");
+            assert_eq!(provider.submits.load(SeqCst), 1);
+            assert_eq!(provider.polls.load(SeqCst), 3);
+            assert_eq!(cancels_settle(&provider).await, usize::from(cancel));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_refused_outright_is_after_acceptance_at_once() {
+        let provider = Scripted::new(vec![failed(404)]);
+        let error = scripted(provider.clone())
+            .generate(&GenerationRequest::prompt("flux-dev", "a cat"))
+            .await
+            .unwrap_err();
+        assert!(error.accepted_job().is_some(), "{error:?}");
+        assert_eq!(provider.polls.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_failures_keep_their_kind_and_message() {
+        let failure = |kind, message: &str| Ok(PollStatus::Failed(JobFailure::new(kind, message)));
+        let run = |script| async move {
+            let provider = Scripted::new(vec![script]);
+            let error = scripted(provider.clone())
+                .generate(&GenerationRequest::prompt("flux-dev", "a cat"))
+                .await
+                .unwrap_err();
+            // A finished failure is final: nothing to cancel, safe to resubmit.
+            assert_eq!(cancels_settle(&provider).await, 0);
+            assert!(error.is_safe_to_resubmit());
+            error
+        };
+        let policy = run(failure(
+            FailureKind::ContentPolicy,
+            "the video was withheld: violence",
+        ))
+        .await;
+        assert!(
+            matches!(&policy, KalpaError::ContentPolicy(m) if m == "fal: the video was withheld: violence"),
+            "{policy:?}"
+        );
+        assert!(!crate::retry::is_retryable(&policy));
+        let invalid = run(failure(
+            FailureKind::InvalidArgument,
+            "durationSeconds must be 4, 6 or 8",
+        ))
+        .await;
+        assert!(
+            matches!(&invalid, KalpaError::ProviderError { status: 400, message } if message.contains("durationSeconds")),
+            "{invalid:?}"
+        );
+        let mut exhausted = JobFailure::new(FailureKind::ResourceExhausted, "quota");
+        exhausted.retry_after = Some(Duration::from_secs(7));
+        let limited = run(Ok(PollStatus::Failed(exhausted))).await;
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(7)));
+        let down = run(failure(FailureKind::Unavailable, "try later")).await;
+        assert!(matches!(
+            down,
+            KalpaError::ProviderError { status: 503, .. }
+        ));
+        // A legacy string failure is still understood.
+        let legacy = run(Ok(PollStatus::Failed("boom".into()))).await;
+        assert!(matches!(
+            legacy,
+            KalpaError::ProviderError { status: 502, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_job_is_handed_over_before_polling_and_resumes_without_a_submit() {
+        let provider = Scripted::new(vec![failed(404)]);
+        let dispatcher = scripted(provider.clone()).with_cancel_abandoned_jobs(false);
+        let seen = std::sync::Mutex::new(None);
+        let error = dispatcher
+            .generate_with(&GenerationRequest::prompt("flux-dev", "a cat"), |job| {
+                // Called before the first poll.
+                assert_eq!(provider.polls.load(SeqCst), 0);
+                *seen.lock().unwrap() = Some(job.clone());
+            })
+            .await
+            .unwrap_err();
+        let job = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(error.accepted_job(), Some(&job));
+        // It survives being stored and read back.
+        let stored = serde_json::to_string(&job).unwrap();
+        let job: AcceptedJob = serde_json::from_str(&stored).unwrap();
+
+        provider.script.lock().unwrap().push_back(done());
+        let output = dispatcher.resume(&job).await.unwrap();
+        assert_eq!(
+            output.response.image_urls(),
+            vec!["https://example/out.png"]
+        );
+        assert_eq!(output.provider_request_id.as_deref(), Some("req-1"));
+        assert_eq!(provider.submits.load(SeqCst), 1);
+
+        dispatcher.cancel(&job).await.unwrap();
+        assert_eq!(provider.cancels.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_resume_past_the_deadline_is_still_the_job() {
+        let provider = Scripted::new(vec![]);
+        let dispatcher = scripted(provider.clone())
+            .with_cancel_abandoned_jobs(false)
+            .with_generation_timeout(Duration::from_millis(40));
+        let job = AcceptedJob {
+            provider: "fal".into(),
+            provider_slug: "fal-ai/flux/dev".into(),
+            region: None,
+            handle: JobHandle {
+                provider_request_id: "req-9".into(),
+                poll_url: None,
+                response_url: None,
+            },
+        };
+        let error = dispatcher.resume(&job).await.unwrap_err();
+        assert_eq!(error.accepted_job(), Some(&job));
+        assert_eq!(provider.submits.load(SeqCst), 0);
+        assert_eq!(cancels_settle(&provider).await, 0);
+    }
+
+    /// One provider, two bindings: a long async video and a sync image.
+    struct Mixed {
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl GenerationProvider for Mixed {
+        fn name(&self) -> &str {
+            "fal"
+        }
+        async fn submit(&self, req: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
+            if req.model.0.contains("video") {
+                return Ok(SubmitOutcome::Async(JobHandle {
+                    provider_request_id: "video".into(),
+                    poll_url: None,
+                    response_url: None,
+                }));
+            }
+            Ok(SubmitOutcome::Sync(GenerationResponse {
+                model: req.model.0.clone(),
+                parts: vec![Part::image_url("https://example/img.png")],
+                usage: None,
+            }))
+        }
+        async fn poll(&self, _: &JobHandle) -> KalpaResult<PollStatus> {
+            self.release.notified().await;
+            done()
+        }
+    }
+
+    fn mixed_registry() -> Registry {
+        use crate::generation::Modality;
+        use crate::registry::{Binding, ModelInfo};
+        let model = |slug: &str, provider_slug: &str| ModelInfo {
+            slug: slug.into(),
+            display_name: slug.into(),
+            supported_gen_types: vec![],
+            input_modalities: vec![Modality::Text],
+            output_modalities: vec![Modality::Image],
+            bindings: vec![Binding {
+                provider: "fal".into(),
+                provider_slug: provider_slug.into(),
+                region: None,
+                async_only: false,
+                priority: 0,
+            }],
+        };
+        Registry::new(vec![
+            model("video", "fal-ai/video-model"),
+            model("image", "fal-ai/image-model"),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_polled_job_gives_the_provider_permit_back() {
+        // The provider's account allows one call at a time.
+        let one = AimdConfig {
+            initial: 1,
+            min: 1,
+            max: 1,
+            ..Default::default()
+        };
+        let limiters = Arc::new(LimiterRegistry::new(one, Map::new()));
+        let provider = Arc::new(Mixed {
+            release: tokio::sync::Notify::new(),
+        });
+        let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
+        providers.insert("fal".into(), provider.clone());
+        let dispatcher = Arc::new(
+            Dispatcher::new(mixed_registry(), providers, limiters.clone())
+                .with_poll_interval(Duration::from_millis(10))
+                .with_acquire_timeout(Duration::from_secs(2)),
+        );
+        let video = tokio::spawn({
+            let dispatcher = dispatcher.clone();
+            async move {
+                dispatcher
+                    .generate(&GenerationRequest::prompt("video", "waves"))
+                    .await
+            }
+        });
+        // Wait until the video is being polled.
+        let (parent, video_binding) = limiters.limiter_for("fal", "fal-ai/video-model", None);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while video_binding.in_flight() == 0 || parent.in_flight() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the video holds its binding, not the provider");
+        // An image on the same provider runs while the video polls.
+        let image = tokio::time::timeout(
+            Duration::from_secs(1),
+            dispatcher.generate(&GenerationRequest::prompt("image", "a cat")),
+        )
+        .await
+        .expect("the image was not starved")
+        .unwrap();
+        assert_eq!(image.image_urls(), vec!["https://example/img.png"]);
+        assert_eq!(video_binding.in_flight(), 1);
+        provider.release.notify_one();
+        video.await.unwrap().unwrap();
+        assert_eq!(video_binding.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn admission_gives_up_after_the_acquire_timeout() {
+        let limiters = Arc::new(LimiterRegistry::new(
+            AimdConfig {
+                initial: 1,
+                min: 1,
+                max: 1,
+                ..Default::default()
+            },
+            Map::new(),
+        ));
+        let (parent, _) = limiters.limiter_for("fal", "fal-ai/flux/dev", None);
+        let held = parent.acquire().await;
+        let provider = Scripted::new(vec![done()]);
+        let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
+        providers.insert("fal".into(), provider.clone());
+        let dispatcher = Dispatcher::new(Registry::with_defaults(), providers, limiters.clone())
+            .with_acquire_timeout(Duration::from_millis(30));
+        let started = Instant::now();
+        let error = dispatcher
+            .generate(&GenerationRequest::prompt("flux-dev", "a cat"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KalpaError::AdmissionTimeout { provider, provider_slug, waited }
+                if provider == "fal" && provider_slug == "fal-ai/flux/dev" && *waited >= Duration::from_millis(30)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(error.is_safe_to_resubmit());
+        assert_eq!(provider.submits.load(SeqCst), 0);
+        // Nothing is left held.
+        assert_eq!(
+            limiters
+                .limiter_for("fal", "fal-ai/flux/dev", None)
+                .1
+                .in_flight(),
+            0
+        );
+        drop(held);
+        dispatcher
+            .generate(&GenerationRequest::prompt("flux-dev", "a cat"))
+            .await
+            .unwrap();
     }
 }

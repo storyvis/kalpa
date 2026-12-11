@@ -3,6 +3,9 @@
 use std::time::Duration;
 use thiserror::Error;
 
+use crate::generation::GenerationResponse;
+use crate::provider::AcceptedJob;
+
 /// The main error type used across all kalpa crates.
 #[derive(Debug, Error)]
 pub enum KalpaError {
@@ -29,6 +32,71 @@ pub enum KalpaError {
     /// Invalid configuration or parameters.
     #[error("Configuration error: {0}")]
     Config(String),
+
+    /// The provider's safety system refused the prompt or withheld the
+    /// output. Sending the same input again gets the same answer; nothing
+    /// is left running.
+    #[error("content_policy: {0}")]
+    ContentPolicy(String),
+
+    /// A request parameter this binding cannot honour as given (an aspect
+    /// ratio it does not make, more images than it allows, an input it does
+    /// not take). Refused before anything was sent, so nothing was billed.
+    /// Not retryable on this binding; another binding may take it.
+    #[error("unsupported parameter `{param}`: {reason}")]
+    UnsupportedParameter {
+        /// The request parameter (`aspect_ratio`, `n`, `seconds`, `image`, ...).
+        param: String,
+        /// Why it was refused.
+        reason: String,
+        /// The values this binding does take, when they are a short list.
+        supported: Vec<String>,
+    },
+
+    /// The provider **accepted** the job (it is running, or ran, and may be
+    /// billed), but kalpa could not deliver its result: polling failed past
+    /// its budget, the deadline passed while polling, or the finished output
+    /// could not be fetched.
+    ///
+    /// **Do not resubmit**: that starts (and bills) a second generation.
+    /// Resume with [`crate::Dispatcher::resume`] or stop it with
+    /// [`crate::Dispatcher::cancel`], using `job`.
+    #[error(
+        "{} accepted job {} but its result was not delivered (do not resubmit; resume or cancel it): {source}",
+        job.provider,
+        job.handle.provider_request_id
+    )]
+    AfterAcceptance {
+        /// Everything needed to resume or cancel the job; serializable.
+        job: Box<AcceptedJob>,
+        /// Whether kalpa already asked the provider to cancel the job.
+        cancel_requested: bool,
+        /// What went wrong after acceptance.
+        source: Box<KalpaError>,
+    },
+
+    /// Only part of a multi-output request was produced (e.g. 2 of 4
+    /// images). The outputs that were made, and billed, are in `response`.
+    /// Resubmitting the whole request bills them again: ask only for what
+    /// is missing, if anything.
+    #[error("only {delivered} of {requested} outputs were produced: {reason}")]
+    Partial {
+        response: Box<GenerationResponse>,
+        requested: u32,
+        delivered: u32,
+        /// Why the rest failed (the first failure).
+        reason: String,
+    },
+
+    /// No admission permit became free within the dispatcher's
+    /// `acquire_timeout`. Nothing was sent; another binding may serve the
+    /// request now.
+    #[error("no capacity for {provider}:{provider_slug} within {waited:?}")]
+    AdmissionTimeout {
+        provider: String,
+        provider_slug: String,
+        waited: Duration,
+    },
 
     /// Any other error.
     #[error("{0}")]
@@ -70,6 +138,65 @@ impl KalpaError {
         match self {
             Self::RateLimited(limit) => limit.retry_after,
             _ => None,
+        }
+    }
+
+    /// Whether sending the same request again cannot start a *second*
+    /// generation of work that already ran.
+    ///
+    /// False for [`KalpaError::AfterAcceptance`] (the job was accepted:
+    /// resume or cancel it) and [`KalpaError::Partial`] (some outputs were
+    /// made and billed). This says nothing about whether a retry would
+    /// succeed: a content-policy refusal is "safe" and pointless. A transport
+    /// error *during* submit is ambiguous (the request may have arrived), see
+    /// [`crate::retry::is_rate_limit_rejection`].
+    pub fn is_safe_to_resubmit(&self) -> bool {
+        !matches!(self, Self::AfterAcceptance { .. } | Self::Partial { .. })
+    }
+
+    /// The accepted job this error is about, when the provider had accepted
+    /// one: persist it to resume or cancel later.
+    pub fn accepted_job(&self) -> Option<&AcceptedJob> {
+        match self {
+            Self::AfterAcceptance { job, .. } => Some(job),
+            _ => None,
+        }
+    }
+
+    /// The HTTP status this error reads as, for callers that answer over
+    /// HTTP: the provider's own for [`KalpaError::ProviderError`], 400 for a
+    /// refusal of the request, 429 for capacity, the underlying error's for
+    /// [`KalpaError::AfterAcceptance`]. `None` when there is no natural one.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::ProviderError { status, .. } => Some(*status),
+            Self::ContentPolicy(_) | Self::UnsupportedParameter { .. } => Some(400),
+            Self::RateLimited(_) | Self::AdmissionTimeout { .. } => Some(429),
+            Self::Auth(_) => Some(401),
+            Self::AfterAcceptance { source, .. } => source.status(),
+            _ => None,
+        }
+    }
+
+    /// An [`KalpaError::AfterAcceptance`] for `job` (not cancelled).
+    pub fn after_acceptance(job: AcceptedJob, source: KalpaError) -> Self {
+        Self::AfterAcceptance {
+            job: Box::new(job),
+            cancel_requested: false,
+            source: Box::new(source),
+        }
+    }
+
+    /// An [`KalpaError::UnsupportedParameter`].
+    pub fn unsupported(
+        param: impl Into<String>,
+        reason: impl Into<String>,
+        supported: &[&str],
+    ) -> Self {
+        Self::UnsupportedParameter {
+            param: param.into(),
+            reason: reason.into(),
+            supported: supported.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
