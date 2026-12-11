@@ -146,12 +146,51 @@ pub(crate) fn aspect_ratio(
     let Some((w, h)) = size(params)? else {
         return Ok(None);
     };
-    Ok(nearest_ratio(w as f64 / h as f64, supported).map(|(name, exact)| {
-        if !exact {
-            tracing::info!(size = %format!("{w}x{h}"), aspect_ratio = name, "size mapped to the nearest aspect ratio the model makes");
-        }
-        name
-    }))
+    size_hint_ratio(w, h, supported).map(Some)
+}
+
+/// How far (in log ratio, about 16%) a `size` hint may be from the ratio it
+/// becomes: Sora's 1792x1024 is 16:9 (1.6% off), gpt-image's 1536x1024 is
+/// 4:3 where 3:2 is not made (12% off); a square is no video ratio.
+const SIZE_HINT_TOLERANCE: f64 = 0.15;
+
+/// The ratio a `WxH` size hint becomes: the nearest of `supported`, unless
+/// it is too far off or two are equally near (a square between 16:9 and
+/// 9:16), which is refused rather than guessed.
+pub(crate) fn size_hint_ratio(
+    w: u32,
+    h: u32,
+    supported: &[&'static str],
+) -> KalpaResult<&'static str> {
+    let want = (w as f64 / h as f64).ln();
+    let mut ranked: Vec<(f64, &'static str)> = supported
+        .iter()
+        .filter_map(|name| Some(((ratio_value(name)?.ln() - want).abs(), *name)))
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let refuse = |why: &str| {
+        KalpaError::unsupported(
+            "size",
+            format!("{w}x{h} {why}; send an aspect_ratio this model makes"),
+            supported,
+        )
+    };
+    let Some(&(distance, name)) = ranked.first() else {
+        return Err(refuse("cannot be mapped"));
+    };
+    if ranked
+        .get(1)
+        .is_some_and(|(d, _)| (d - distance).abs() < 1e-9)
+    {
+        return Err(refuse("is as near to one supported ratio as another"));
+    }
+    if distance > SIZE_HINT_TOLERANCE {
+        return Err(refuse("is not near any aspect ratio this model makes"));
+    }
+    if distance > RATIO_TOLERANCE {
+        tracing::info!(size = %format!("{w}x{h}"), aspect_ratio = name, "size mapped to the nearest aspect ratio the model makes");
+    }
+    Ok(name)
 }
 
 /// A video resolution from `table` (name, short side in pixels, ascending):
@@ -257,8 +296,14 @@ mod tests {
         assert_eq!(ratio(json!({"size": "1024x1792"})).unwrap(), Some("9:16"));
         assert_eq!(ratio(json!({"size": "auto"})).unwrap(), None);
         assert_eq!(ratio(json!({})).unwrap(), None);
-        // A size is a hint: the nearest ratio is taken.
-        assert_eq!(ratio(json!({"size": "1000x700"})).unwrap(), Some("16:9"));
+        // A size is a hint, but not a guess: a size far from every video
+        // ratio (1000x700 is 22% off 16:9), or a square (as near 16:9 as
+        // 9:16), is refused, naming `size` and what is offered.
+        for size in ["1000x700", "1024x1024", "720x720"] {
+            let (param, supported) = unsupported(ratio(json!({ "size": size })).unwrap_err());
+            assert_eq!(param, "size", "{size}");
+            assert_eq!(supported, vec!["16:9", "9:16"]);
+        }
         // An explicit cinema ratio is refused, naming the parameter and what is offered.
         let (param, supported) = unsupported(ratio(json!({"aspect_ratio": "2.39:1"})).unwrap_err());
         assert_eq!(param, "aspect_ratio");

@@ -25,8 +25,8 @@ use crate::generation::{
     GenerationRequest, GenerationResponse, ModelRef, SpeechRequest, TranscriptionRequest,
 };
 use crate::provider::{
-    AcceptedJob, CancelOnDrop, FailureKind, GenerationProvider, PollStatus, SpeechProvider,
-    SubmitOutcome, TranscriptionProvider,
+    AcceptedJob, AppliedParams, CancelOnDrop, FailureKind, GenerationProvider, PollStatus,
+    SpeechProvider, SubmitOutcome, TranscriptionProvider,
 };
 use crate::ratelimit::{AimdLimiter, LimiterRegistry, Permit};
 use crate::registry::{Binding, Registry};
@@ -46,6 +46,10 @@ pub struct GenerationOutput {
     /// The provider's id for the work (fal request id, Vertex operation
     /// name, Gemini interaction id), when it gave one: for audit.
     pub provider_request_id: Option<String>,
+    /// What the provider was sent for the media parameters: the ratio and
+    /// resolution a `size` hint became, the outputs asked for. Empty from
+    /// [`Dispatcher::resume`] and for providers that do not report it.
+    pub applied: AppliedParams,
 }
 
 /// Routes generation requests to providers, gated by per-binding AIMD limiters
@@ -264,9 +268,12 @@ impl Dispatcher {
     /// [`AcceptedJob`] (to a database, say) and later [`Self::resume`] or
     /// [`Self::cancel`] it. Not called for work a provider finishes
     /// synchronously. The job's cancellation is armed before the hook runs:
-    /// a hook that panics, or a deadline that passes while it runs, cancels
-    /// the job (when [`Self::with_cancel_abandoned_jobs`] is on) rather
-    /// than orphaning it. The hook's time counts toward the deadline.
+    /// a deadline that passes, or a caller that drops the call, while it
+    /// runs cancels the job (when [`Self::with_cancel_abandoned_jobs`] is
+    /// on). A hook that panics is caught: the job is left running and
+    /// returned as [`KalpaError::AfterAcceptance`] (`cancel_requested:
+    /// false`), so it is never orphaned. The hook's time counts toward the
+    /// deadline.
     pub async fn generate_with<F, Fut>(
         &self,
         request: &GenerationRequest,
@@ -315,6 +322,38 @@ impl Dispatcher {
         }
     }
 
+    /// Check a request as [`Self::generate`] would before sending it: the
+    /// model resolves to a binding with a provider, and that provider takes
+    /// its parameters. Takes no permit and sends nothing, so it can run when
+    /// a job is created and fail it at once (an `UnsupportedParameter`, an
+    /// unknown model) rather than when the job runs.
+    pub fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
+        self.prepare(request).map(|_| ())
+    }
+
+    /// The binding, its provider, the request as the provider is sent it,
+    /// and what the provider makes of its parameters.
+    fn prepare(
+        &self,
+        request: &GenerationRequest,
+    ) -> KalpaResult<(
+        Binding,
+        &Arc<dyn GenerationProvider>,
+        GenerationRequest,
+        AppliedParams,
+    )> {
+        let resolved = self.registry.resolve(&request.model)?;
+        let bound = resolved.binding;
+        let provider = self.providers.get(&bound.provider).ok_or_else(|| {
+            KalpaError::Config(format!("No provider instance for '{}'", bound.provider))
+        })?;
+        // Pass the provider-specific slug down as the model id.
+        let mut preq = request.clone();
+        preq.model = ModelRef(bound.provider_slug.clone());
+        let applied = provider.validate(&preq)?;
+        Ok((bound, provider, preq, applied))
+    }
+
     async fn generate_inner<F, Fut>(
         &self,
         request: &GenerationRequest,
@@ -326,17 +365,9 @@ impl Dispatcher {
         Fut: Future<Output = ()> + Send,
     {
         let set_stage = |next: Stage| *stage.lock().unwrap_or_else(|e| e.into_inner()) = next;
-        let resolved = self.registry.resolve(&request.model)?;
-        let bound = &resolved.binding;
-        let provider = self.providers.get(&bound.provider).ok_or_else(|| {
-            KalpaError::Config(format!("No provider instance for '{}'", bound.provider))
-        })?;
-
-        // Pass the provider-specific slug down as the model id.
-        let mut preq = request.clone();
-        preq.model = ModelRef(bound.provider_slug.clone());
         // Refused before queueing for admission, not after.
-        provider.validate(&preq)?;
+        let (bound, provider, preq, applied) = self.prepare(request)?;
+        let bound = &bound;
 
         let (parent, binding, permit, parent_permit) = self.admit(bound).await?;
         let start = Instant::now();
@@ -347,6 +378,7 @@ impl Dispatcher {
             provider_slug: bound.provider_slug.clone(),
             region: bound.region.clone(),
             provider_request_id,
+            applied: applied.clone(),
         };
         let outcome = self
             .submit_with_retry(&parent, &binding, || {
@@ -384,23 +416,46 @@ impl Dispatcher {
             }
             SubmitOutcome::Async(handle) => {
                 // Accepted: a successful submit, which is what lets the
-                // account limit grow back after back-pressure. The account
-                // slot is then free for other work while this job is polled;
-                // its binding slot stays held.
-                parent.on_completed(&parent_permit, start.elapsed());
+                // account limit grow back after back-pressure (its latency,
+                // a submit's, is no sample of a generation's, so it is not
+                // fed to the latency gradient). The account slot is then
+                // free for other work while this job is polled; its binding
+                // slot stays held.
+                parent.on_accepted(&parent_permit);
                 drop(parent_permit);
                 let job = AcceptedJob {
                     provider: bound.provider.clone(),
                     provider_slug: bound.provider_slug.clone(),
                     region: bound.region.clone(),
                     handle,
-                    expected_outputs: crate::params::count(preq.params.as_ref(), u32::MAX)
-                        .ok()
-                        .filter(|n| *n > 1),
+                    // Only when the provider honours `n` (Sora, say, makes
+                    // one whatever it says).
+                    expected_outputs: applied.outputs.filter(|n| *n > 1),
                 };
                 set_stage(Stage::Accepted(job.clone()));
                 let mut cancellation = self.cancellation(provider, &job);
-                on_accepted(job.clone()).await;
+                // A hook that panics (say, before it persisted the job) must
+                // not lose the job: it is the error, to persist or resume.
+                let hooked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_accepted(job.clone())
+                }));
+                let finished = match hooked {
+                    Ok(hook) => {
+                        use futures_util::FutureExt;
+                        std::panic::AssertUnwindSafe(hook).catch_unwind().await
+                    }
+                    Err(panic) => Err(panic),
+                };
+                if finished.is_err() {
+                    // Left running: nothing was abandoned, and the caller
+                    // gets the job.
+                    cancellation.handle = None;
+                    return Err(KalpaError::AfterAcceptance {
+                        job: Box::new(job),
+                        cancel_requested: false,
+                        source: Box::new(KalpaError::Other("the on_accepted hook panicked".into())),
+                    });
+                }
                 let response = self
                     .drive(provider, &job, &binding, &permit, start, &mut cancellation)
                     .await?;
@@ -534,6 +589,7 @@ impl Dispatcher {
                 provider_slug: job.provider_slug.clone(),
                 region: job.region.clone(),
                 provider_request_id: Some(job.handle.provider_request_id.clone()),
+                applied: AppliedParams::default(),
             })
         };
         tokio::time::timeout(self.generation_timeout, run)
@@ -1165,6 +1221,8 @@ mod tests {
         submits: AtomicUsize,
         polls: AtomicUsize,
         cancels: AtomicUsize,
+        /// Whether it honours `n` (reports it as its outputs).
+        honours_n: bool,
     }
 
     impl Scripted {
@@ -1214,6 +1272,15 @@ mod tests {
         async fn cancel(&self, _: &JobHandle) -> KalpaResult<()> {
             self.cancels.fetch_add(1, SeqCst);
             Ok(())
+        }
+        fn validate(&self, req: &GenerationRequest) -> KalpaResult<AppliedParams> {
+            Ok(AppliedParams {
+                outputs: self
+                    .honours_n
+                    .then(|| crate::params::count(req.params.as_ref(), 10))
+                    .transpose()?,
+                ..Default::default()
+            })
         }
     }
 
@@ -1530,14 +1597,9 @@ mod tests {
     /// burst halves it, accepted jobs at the ceiling grow it back.
     #[tokio::test]
     async fn the_provider_limit_recovers_after_a_burst_through_async_jobs() {
-        // Latency is not under test: keep the gradient from tripping.
-        let limiters = Arc::new(LimiterRegistry::new(
-            AimdConfig {
-                latency_threshold: f64::MAX,
-                ..Default::default()
-            },
-            Map::new(),
-        ));
+        // The latency gradient is on (the default): acceptances must not
+        // feed it.
+        let limiters = Arc::new(LimiterRegistry::new(AimdConfig::default(), Map::new()));
         let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
         providers.insert(
             "fal".into(),
@@ -1572,10 +1634,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_async_job_with_fewer_outputs_than_asked_is_partial() {
-        let provider = Scripted::new(vec![done()]);
+        let mut honours = Scripted {
+            honours_n: true,
+            ..Default::default()
+        };
+        honours.script = std::sync::Mutex::new(vec![done()].into());
         let mut request = GenerationRequest::prompt("flux-dev", "a cat");
         request.params = Some(serde_json::json!({"n": "3"}));
-        let error = scripted(provider.clone())
+        let error = scripted(Arc::new(honours))
             .generate(&request)
             .await
             .unwrap_err();
@@ -1584,6 +1650,74 @@ mod tests {
             "{error:?}"
         );
         assert!(!error.is_safe_to_resubmit());
+        // A provider that makes one whatever `n` says (Sora) is not held to it.
+        let output = scripted(Scripted::new(vec![done()]))
+            .generate_with(&request, |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(output.response.parts.len(), 1);
+        assert_eq!(output.applied.outputs, None);
+    }
+
+    /// A hook that panics (before it persisted the job, say) does not lose
+    /// the job: it is the error, and it is left running.
+    #[tokio::test]
+    async fn a_panicking_hook_hands_back_the_job() {
+        for cancel in [true, false] {
+            let provider = Scripted::new(vec![]);
+            let error = scripted(provider.clone())
+                .with_cancel_abandoned_jobs(cancel)
+                .generate_with(&GenerationRequest::prompt("flux-dev", "a cat"), |_| async {
+                    panic!("the database is down")
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, KalpaError::AfterAcceptance { job, cancel_requested: false, .. }
+                    if job.handle.provider_request_id == "req-1"),
+                "{error:?}"
+            );
+            assert!(!error.is_safe_to_resubmit());
+            assert_eq!(provider.polls.load(SeqCst), 0);
+            assert_eq!(cancels_settle(&provider, 0).await, 0, "cancel={cancel}");
+        }
+        // Panicking while building the future is caught too.
+        let error = scripted(Scripted::new(vec![]))
+            .generate_with(
+                &GenerationRequest::prompt("flux-dev", "a cat"),
+                |_| -> std::future::Ready<()> { panic!("before the future") },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.accepted_job().is_some(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn validate_checks_a_request_without_a_permit_or_a_request() {
+        // Refused: the parameter error, nothing taken or sent.
+        let limiters = Arc::new(LimiterRegistry::new(AimdConfig::default(), Map::new()));
+        let mut providers: HashMap<String, Arc<dyn GenerationProvider>> = HashMap::new();
+        providers.insert("fal".into(), Arc::new(Refusing));
+        let d = Dispatcher::new(Registry::with_defaults(), providers, limiters.clone());
+        let error = d
+            .validate(&GenerationRequest::prompt("flux-dev", "a cat"))
+            .unwrap_err();
+        assert!(
+            matches!(error, KalpaError::UnsupportedParameter { .. }),
+            "{error:?}"
+        );
+        let (parent, binding) = limiters.limiter_for("fal", "fal-ai/flux/dev", None);
+        assert_eq!((parent.in_flight(), binding.in_flight()), (0, 0));
+        // Accepted: Ok, still nothing submitted.
+        let provider = Scripted::new(vec![]);
+        let d = scripted(provider.clone());
+        d.validate(&GenerationRequest::prompt("flux-dev", "a cat"))
+            .unwrap();
+        assert_eq!(provider.submits.load(SeqCst), 0);
+        // A model that does not resolve is refused as generate would.
+        assert!(d
+            .validate(&GenerationRequest::prompt("no-such-model", "a cat"))
+            .is_err());
     }
 
     #[test]
@@ -1613,7 +1747,7 @@ mod tests {
         async fn poll(&self, _: &JobHandle) -> KalpaResult<PollStatus> {
             unreachable!()
         }
-        fn validate(&self, _: &GenerationRequest) -> KalpaResult<()> {
+        fn validate(&self, _: &GenerationRequest) -> KalpaResult<AppliedParams> {
             Err(KalpaError::unsupported("n", "too many", &[]))
         }
     }

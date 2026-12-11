@@ -22,7 +22,8 @@ use crate::generation::{GenerationRequest, GenerationResponse, Modality, Part};
 use crate::http::check_response;
 use crate::params::{self, param, str_param};
 use crate::provider::{
-    AcceptedJob, FailureKind, GenerationProvider, JobFailure, JobHandle, PollStatus, SubmitOutcome,
+    AcceptedJob, AppliedParams, FailureKind, GenerationProvider, JobFailure, JobHandle, PollStatus,
+    SubmitOutcome,
 };
 use crate::types::Usage;
 
@@ -728,6 +729,36 @@ pub(crate) fn omni_body(
     Ok(json!({"model": model, "input": input, "response_format": format}))
 }
 
+/// What an Omni body asks for.
+pub(crate) fn omni_applied(body: &Value) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["response_format.aspect_ratio"],
+        &["response_format.resolution"],
+        None,
+    )
+}
+
+/// What a `generateContent` image body asks for.
+pub(crate) fn image_applied(body: &Value, outputs: Option<u32>) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["generationConfig.imageConfig.aspectRatio"],
+        &["generationConfig.imageConfig.imageSize"],
+        outputs,
+    )
+}
+
+/// What a Veo body asks for.
+pub(crate) fn veo_applied(body: &Value) -> AppliedParams {
+    AppliedParams::read(
+        body,
+        &["parameters.aspectRatio"],
+        &["parameters.resolution"],
+        None,
+    )
+}
+
 /// Whether an interaction has ended (with or without a video).
 fn interaction_ended(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "incomplete")
@@ -907,15 +938,21 @@ impl GeminiProvider {
         body: &Value,
     ) -> KalpaResult<GenerationResponse> {
         let url = format!("{}/models/{model}:generateContent", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", self.key())
-            .json(body)
-            .send()
-            .await?;
-        let resp = check_response(resp, "gemini").await?;
-        parse_generate_content(model, wants_image, crate::http::read_json(resp).await?)
+        // The call is the generation: a 5xx or a broken reply may come after
+        // it ran.
+        let reply = async {
+            let resp = self
+                .http
+                .post(&url)
+                .header("x-goog-api-key", self.key())
+                .json(body)
+                .send()
+                .await?;
+            crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await
+        }
+        .await
+        .map_err(|e| e.after_generating_submit("gemini", model))?;
+        parse_generate_content(model, wants_image, reply)
     }
 
     /// A finished video's bytes as a `data:` URL part. The file is fetched
@@ -994,15 +1031,21 @@ impl GenerationProvider for GeminiProvider {
         let model = request.model.split().1;
         self.validate(request)?;
         if wants_video(model, request) {
-            let resp = self
-                .http
-                .post(format!("{}/interactions", self.base_url))
-                .header("x-goog-api-key", self.key())
-                .json(&omni_body(model, request, true)?)
-                .send()
-                .await?;
-            let resp = check_response(resp, "gemini").await?;
-            let interaction: Value = crate::http::read_json(resp).await?;
+            let body = omni_body(model, request, true)?;
+            // One call that runs for minutes: a 5xx or a broken connection
+            // may come while the video is being made, or after.
+            let interaction: Value = async {
+                let resp = self
+                    .http
+                    .post(format!("{}/interactions", self.base_url))
+                    .header("x-goog-api-key", self.key())
+                    .json(&body)
+                    .send()
+                    .await?;
+                crate::http::read_json::<Value>(check_response(resp, "gemini").await?).await
+            }
+            .await
+            .map_err(|e| e.after_generating_submit("gemini", model))?;
             let id = interaction["id"].as_str().map(str::to_string);
             let part = match omni_result("gemini", model, &interaction, true)? {
                 (mime, OmniVideo::Data(data)) => Part::Video {
@@ -1086,7 +1129,7 @@ impl GenerationProvider for GeminiProvider {
 
     /// Everything submit would refuse before sending: Veo and Imagen (not
     /// served by the Gemini API), and the request's parameters.
-    fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
         let model = request.model.split().1;
         // Neither is served here any more: refused, so the caller can move
         // to a binding that serves it (Vertex), not sent somewhere wrong.
@@ -1107,17 +1150,19 @@ impl GenerationProvider for GeminiProvider {
             });
         }
         if wants_video(model, request) {
-            return omni_body(model, request, true).map(|_| ());
+            return omni_body(model, request, true).map(|body| omni_applied(&body));
         }
-        generate_content_body(request)?;
-        if request
+        let body = generate_content_body(request)?;
+        let outputs = if request
             .response_modalities
             .as_ref()
             .is_some_and(|m| m.contains(&Modality::Image))
         {
-            image_count(request)?;
-        }
-        Ok(())
+            Some(image_count(request)? as u32)
+        } else {
+            None
+        };
+        Ok(image_applied(&body, outputs))
     }
 
     /// Resume an Omni video whose delivery failed after it was made: fetch

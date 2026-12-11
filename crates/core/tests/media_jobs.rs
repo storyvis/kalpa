@@ -634,10 +634,89 @@ async fn sora_sizes_become_the_nearest_ratio_and_the_resolution_at_or_above() {
             .respond_with(veo_done())
             .mount(&server)
             .await;
-        dispatcher(&server)
-            .generate(&video("veo", json!({"size": size})))
+        let output = dispatcher(&server)
+            .generate_with(&video("veo", json!({"size": size})), |_| async {})
             .await
             .unwrap();
+        // What the size became is reported.
+        assert_eq!(output.applied.aspect_ratio.as_deref(), Some(ratio));
+        assert_eq!(output.applied.resolution.as_deref(), Some("1080p"));
+    }
+}
+
+#[tokio::test]
+async fn a_size_far_from_every_video_ratio_is_refused_not_guessed() {
+    let server = MockServer::start().await;
+    let d = dispatcher(&server);
+    for model in ["veo", "omni"] {
+        for size in ["1024x1024", "1000x700"] {
+            let request = video(model, json!({ "size": size }));
+            let error = d.validate(&request).unwrap_err();
+            assert!(
+                matches!(&error, KalpaError::UnsupportedParameter { param, supported, .. }
+                    if param == "size" && supported == &["16:9", "9:16"]),
+                "{model} {size}: {error:?}"
+            );
+            let error = d.generate(&request).await.unwrap_err();
+            assert!(
+                matches!(&error, KalpaError::UnsupportedParameter { param, .. } if param == "size"),
+                "{model} {size}: {error:?}"
+            );
+        }
+    }
+    // Valid requests pass validation; nothing is sent either way.
+    d.validate(&video("veo", json!({"size": "1792x1024"})))
+        .unwrap();
+    d.validate(&video("omni", json!({"aspect_ratio": "9:16"})))
+        .unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_gpt_image_size_reaches_imagen_as_its_nearest_ratio_and_says_so() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(imagen_path()))
+        .and(body_partial_json(
+            json!({"parameters": {"aspectRatio": "4:3", "sampleCount": 1}}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"predictions": [
+                {"bytesBase64Encoded": "QQ==", "mimeType": "image/png"},
+            ]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = dispatcher(&server)
+        .generate_with(&image("imagen", json!({"size": "1536x1024"})), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(output.applied.aspect_ratio.as_deref(), Some("4:3"));
+    assert_eq!(output.applied.outputs, Some(1));
+}
+
+#[tokio::test]
+async fn an_omni_5xx_may_have_come_after_the_video_was_made() {
+    for (status, unknown) in [(500, true), (502, true), (504, true), (503, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .respond_with(google_error(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = dispatcher(&server)
+            .generate(&video("omni", json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(&error, KalpaError::SubmitOutcomeUnknown { provider_slug, .. } if provider_slug == "gemini-omni-1.2-flash"),
+            unknown,
+            "{status}: {error:?}"
+        );
+        // 503 is an overload refusal before anything ran.
+        assert_eq!(error.is_safe_to_resubmit(), !unknown, "{status}");
     }
 }
 

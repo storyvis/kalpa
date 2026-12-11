@@ -34,6 +34,48 @@ pub struct JobHandle {
     pub response_url: Option<String>,
 }
 
+/// The media parameters a provider will send for a request, as it maps
+/// them: an `aspect_ratio` or `resolution` from a `size` hint shows here as
+/// the value used. `None` when the request did not set it and the provider
+/// does not report its default, or the provider does not report at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedParams {
+    /// The aspect ratio sent (`"16:9"`).
+    pub aspect_ratio: Option<String>,
+    /// The resolution or output size sent (`"1080p"`, `"2K"`).
+    pub resolution: Option<String>,
+    /// How many outputs one request makes, when the provider honours `n`
+    /// (fal `num_images`, Imagen `sampleCount`, Gemini image calls); `None`
+    /// for a provider that makes one whatever `n` says.
+    pub outputs: Option<u32>,
+}
+
+impl AppliedParams {
+    /// From the body a provider will send: the first of the dotted paths in
+    /// `ratio` / `resolution` that holds a string.
+    pub(crate) fn read(
+        body: &serde_json::Value,
+        ratio: &[&str],
+        resolution: &[&str],
+        outputs: Option<u32>,
+    ) -> Self {
+        let at = |path: &[&str]| {
+            path.iter()
+                .map(|p| {
+                    p.split('.')
+                        .try_fold(body, |v, k| v.get(k))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .find_map(|v| v.map(str::to_string))
+        };
+        Self {
+            aspect_ratio: at(ratio),
+            resolution: at(resolution),
+            outputs,
+        }
+    }
+}
+
 /// A job a provider has accepted, with the binding that runs it: what
 /// [`crate::Dispatcher::resume`] and [`crate::Dispatcher::cancel`] take.
 /// Serializable, so it can be stored (e.g. on a generation row) the moment
@@ -285,10 +327,12 @@ pub trait GenerationProvider: Send + Sync {
 
     /// Check a request without sending it: refuse what this provider would
     /// refuse at submit (an unsupported parameter, an unserved model), so a
-    /// caller is not queued for admission only to be refused. The default
-    /// accepts everything.
-    fn validate(&self, _request: &GenerationRequest) -> KalpaResult<()> {
-        Ok(())
+    /// caller is not queued for admission only to be refused, and say what
+    /// it will send ([`AppliedParams`]: what a `size` hint became, how many
+    /// outputs to expect). The default accepts everything and reports
+    /// nothing.
+    fn validate(&self, _request: &GenerationRequest) -> KalpaResult<AppliedParams> {
+        Ok(AppliedParams::default())
     }
 
     /// Ask the provider to stop an accepted job (best effort: a job already

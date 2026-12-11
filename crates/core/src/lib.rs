@@ -30,9 +30,9 @@ pub use generation::{
     TranscriptionRequest,
 };
 pub use provider::{
-    AcceptedJob, CompletionProvider, EmbeddingProvider, FailureKind, GenerationProvider,
-    ImageGenerationProvider, JobFailure, JobHandle, PollStatus, SpeechProvider, SubmitOutcome,
-    TranscriptionProvider, VideoGenerationProvider,
+    AcceptedJob, AppliedParams, CompletionProvider, EmbeddingProvider, FailureKind,
+    GenerationProvider, ImageGenerationProvider, JobFailure, JobHandle, PollStatus, SpeechProvider,
+    SubmitOutcome, TranscriptionProvider, VideoGenerationProvider,
 };
 pub use ratelimit::{AimdConfig, AimdLimiter, BindingSpec, LimiterRegistry, Permit};
 pub use registry::{Binding, ModelInfo, Registry, Resolved};

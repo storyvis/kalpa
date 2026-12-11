@@ -11,8 +11,8 @@ use std::time::Duration;
 use crate::error::{KalpaError, KalpaResult};
 use crate::generation::{GenerationRequest, GenerationResponse, Part};
 use crate::provider::{
-    GenerationProvider, ImageGenerationProvider, JobHandle, PollStatus, SubmitOutcome,
-    VideoGenerationProvider,
+    AppliedParams, GenerationProvider, ImageGenerationProvider, JobHandle, PollStatus,
+    SubmitOutcome, VideoGenerationProvider,
 };
 use crate::types::{
     GeneratedImage, GeneratedVideo, ImageGenerationRequest, ImageGenerationResponse,
@@ -895,7 +895,11 @@ impl GenerationProvider for FalAIProvider {
 
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let (model_id, body) = fal_request(request)?;
-        let submit = self.submit_direct(&model_id, &body).await?;
+        // A 5xx or a broken reply may come after the job was queued.
+        let submit = self
+            .submit_direct(&model_id, &body)
+            .await
+            .map_err(|e| e.after_generating_submit("fal", &model_id))?;
         Ok(SubmitOutcome::Async(JobHandle {
             provider_request_id: submit.request_id,
             poll_url: Some(submit.status_url),
@@ -903,8 +907,15 @@ impl GenerationProvider for FalAIProvider {
         }))
     }
 
-    fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
-        fal_request(request).map(|_| ())
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
+        let (_, body) = fal_request(request)?;
+        let outputs = body["num_images"].as_u64().map(|n| n as u32);
+        Ok(AppliedParams::read(
+            &body,
+            &["aspect_ratio"],
+            &["resolution", "image_size"],
+            outputs,
+        ))
     }
 
     async fn cancel(&self, handle: &JobHandle) -> KalpaResult<()> {
@@ -1012,12 +1023,22 @@ fn fal_failure(status: Option<u16>, message: &str) -> crate::provider::JobFailur
     ]) {
         FailureKind::ContentPolicy
     } else if matches!(status, Some(400 | 422))
+        // Only wording about the caller's input: "invalid CUDA state" is
+        // the worker's trouble, not the request's.
         || says(&[
-            "invalid",
-            "validation",
-            "must be",
-            "not a valid",
-            "unprocessable",
+            "validation error",
+            "failed validation",
+            "invalid input",
+            "invalid value",
+            "invalid parameter",
+            "invalid argument",
+            "invalid request",
+            "is not a valid",
+            "must be at",
+            "must be one of",
+            "must be between",
+            "field required",
+            "unprocessable entity",
         ])
     {
         FailureKind::InvalidArgument
@@ -1299,6 +1320,15 @@ mod security_tests {
         );
         assert_eq!(
             fal_failure(None, "num_images must be at most 4").kind,
+            FailureKind::InvalidArgument
+        );
+        // A worker's own trouble is not the request's fault.
+        assert_eq!(
+            fal_failure(None, "Internal error: invalid CUDA state").kind,
+            FailureKind::Unknown
+        );
+        assert_eq!(
+            fal_failure(None, "Validation error: image_size is not a valid preset").kind,
             FailureKind::InvalidArgument
         );
     }

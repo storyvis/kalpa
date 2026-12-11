@@ -10,7 +10,9 @@ use crate::provider::AcceptedJob;
 #[derive(Debug, Error)]
 pub enum KalpaError {
     /// HTTP/network-level error from the underlying client.
-    #[error("HTTP error: {0}")]
+    /// Its text is scrubbed of resource paths (`projects/…`) and key-like
+    /// words.
+    #[error("HTTP error: {}", crate::http::scrub(&.0.to_string()))]
     Http(reqwest::Error),
 
     /// Serialization/deserialization error.
@@ -174,17 +176,17 @@ impl KalpaError {
             Self::AfterAcceptance { .. }
             | Self::Partial { .. }
             | Self::SubmitOutcomeUnknown { .. } => false,
-            Self::Http(error) => error.is_connect(),
+            Self::Http(error) => !sent(error),
             _ => true,
         }
     }
 
     /// Whether this error came after the request may have been taken up by
-    /// the provider: a transport failure once connected, or a successful
-    /// reply that could not be read.
+    /// the provider: a transport failure once the request could have been
+    /// sent, or a successful reply that could not be read.
     pub(crate) fn may_have_been_accepted(&self) -> bool {
         match self {
-            Self::Http(error) => !error.is_connect(),
+            Self::Http(error) => sent(error),
             Self::ProviderError {
                 status: 502,
                 message,
@@ -216,6 +218,30 @@ impl KalpaError {
                 source.status()
             }
             _ => None,
+        }
+    }
+
+    /// This error from a submit that itself generates (an Omni video, an
+    /// image call, a queue submit), as the caller should read it: a 500, 502
+    /// or 504 may come after the provider took the request up (a gateway
+    /// timing out on a generation that goes on, a crash after the work was
+    /// queued), so it is [`KalpaError::SubmitOutcomeUnknown`], as is a
+    /// transport failure once sent. A 503 or 429 is a refusal before
+    /// anything ran, and stays as it is.
+    pub(crate) fn after_generating_submit(
+        self,
+        provider: impl Into<String>,
+        provider_slug: impl Into<String>,
+    ) -> Self {
+        match self {
+            Self::ProviderError {
+                status: 500 | 502 | 504,
+                ..
+            } => Self::submit_outcome_unknown(provider, provider_slug, self),
+            error if error.may_have_been_accepted() => {
+                Self::submit_outcome_unknown(provider, provider_slug, error)
+            }
+            other => other,
         }
     }
 
@@ -257,6 +283,13 @@ impl KalpaError {
 
 /// The last segment of a job id (`…/operations/abc` is `abc`): enough to
 /// name it in a message without a project path.
+/// Whether a transport error may have come after the request reached the
+/// provider: not when it could not be built or the connection was never
+/// made.
+fn sent(error: &reqwest::Error) -> bool {
+    !(error.is_connect() || error.is_builder())
+}
+
 fn short_id(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
@@ -267,5 +300,61 @@ pub type KalpaResult<T> = Result<T, KalpaError>;
 impl From<reqwest::Error> for KalpaError {
     fn from(error: reqwest::Error) -> Self {
         Self::Http(error.without_url())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_could_not_be_built_was_never_sent() {
+        let error = reqwest::Client::new().get("not a url").build().unwrap_err();
+        assert!(error.is_builder());
+        let error = KalpaError::Http(error);
+        assert!(!error.may_have_been_accepted());
+        assert!(error.is_safe_to_resubmit());
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_show_resource_paths() {
+        // A local port nothing listens on: the connection is refused.
+        let error = reqwest::Client::new()
+            .post("http://127.0.0.1:9/v1/projects/secret-project/locations/x:predict")
+            .send()
+            .await
+            .unwrap_err();
+        let text = KalpaError::Http(error).to_string();
+        assert!(!text.contains("secret-project"), "{text}");
+        let wrapped = KalpaError::submit_outcome_unknown(
+            "vertex",
+            "veo",
+            KalpaError::ProviderError {
+                status: 500,
+                message: crate::http::scrub("at projects/secret-project/operations/1"),
+            },
+        );
+        assert!(!wrapped.to_string().contains("secret-project"), "{wrapped}");
+    }
+
+    #[test]
+    fn a_generating_submit_5xx_is_an_unknown_outcome_but_overload_is_not() {
+        let error = |status| KalpaError::ProviderError {
+            status,
+            message: "x".into(),
+        };
+        for status in [500, 502, 504] {
+            let e = error(status).after_generating_submit("gemini", "omni");
+            assert!(
+                matches!(e, KalpaError::SubmitOutcomeUnknown { .. }),
+                "{status}"
+            );
+            assert!(!e.is_safe_to_resubmit());
+        }
+        for status in [503, 429, 400] {
+            let e = error(status).after_generating_submit("gemini", "omni");
+            assert!(matches!(e, KalpaError::ProviderError { .. }), "{status}");
+            assert!(e.is_safe_to_resubmit());
+        }
     }
 }

@@ -10,8 +10,8 @@ use crate::auth::{ServiceAccount, VertexAuthToken};
 use crate::error::{KalpaError, KalpaResult};
 use crate::generation::{GenerationRequest, GenerationResponse, Modality, Part};
 use crate::provider::{
-    CompletionProvider, GenerationProvider, ImageGenerationProvider, JobHandle, PollStatus,
-    SubmitOutcome, VideoGenerationProvider,
+    AppliedParams, CompletionProvider, GenerationProvider, ImageGenerationProvider, JobHandle,
+    PollStatus, SubmitOutcome, VideoGenerationProvider,
 };
 use crate::types::{
     CompletionRequest, CompletionResponse, GeneratedImage, GeneratedVideo, ImageGenerationRequest,
@@ -263,7 +263,14 @@ impl VertexProvider {
                         inner.refresh_failed_at = Some(std::time::Instant::now());
                         tracing::warn!(%error, "Vertex AI token refresh failed; the current token is still valid");
                     }
-                    Err(error) => return Err(error),
+                    // Nothing was sent to Vertex yet: an auth failure (safe
+                    // to fail over), never a transport error that could read
+                    // as "the request may have been taken up".
+                    Err(error) => {
+                        return Err(KalpaError::Auth(crate::http::scrub(&format!(
+                            "Vertex AI access token could not be minted: {error}"
+                        ))))
+                    }
                 }
             }
         }
@@ -935,9 +942,12 @@ impl GenerationProvider for VertexProvider {
                 "{host}/v1beta1/projects/{}/locations/global/interactions",
                 self.project_id
             );
+            // One call that runs for minutes: a 5xx or a broken connection
+            // may come while the video is being made, or after.
             let interaction = self
                 .post_json(url, &gemini::omni_body(&model, request, false)?)
-                .await?;
+                .await
+                .map_err(|e| e.after_generating_submit("vertex", &model))?;
             let part = match gemini::omni_result("vertex", &model, &interaction, false)? {
                 (mime, gemini::OmniVideo::Data(data)) => Part::Video {
                     url: format!("data:{mime};base64,{data}"),
@@ -965,7 +975,10 @@ impl GenerationProvider for VertexProvider {
         // Veo: a long-running operation, polled by `poll`.
         if gemini::is_veo(&model) || wants(Modality::Video) {
             let url = self.model_url(&self.video_location, &model, "predictLongRunning");
-            let operation = self.post_json(url, &gemini::veo_body(request)?).await?;
+            let operation = self
+                .post_json(url, &gemini::veo_body(request)?)
+                .await
+                .map_err(|e| e.after_generating_submit("vertex", &model))?;
             let name = operation["name"].as_str().unwrap_or_default();
             // Vertex answered 200: the operation is running. A name that
             // cannot be used is not a refusal the caller may resubmit after.
@@ -988,9 +1001,12 @@ impl GenerationProvider for VertexProvider {
             let calls = gemini::image_count(request)?;
             let results = futures_util::stream::iter(0..calls)
                 .map(|_| async {
-                    self.post_json(url.clone(), &body).await.and_then(|v| {
-                        gemini::parse_generate_content(&model, wants(Modality::Image), v)
-                    })
+                    self.post_json(url.clone(), &body)
+                        .await
+                        .map_err(|e| e.after_generating_submit("vertex", &model))
+                        .and_then(|v| {
+                            gemini::parse_generate_content(&model, wants(Modality::Image), v)
+                        })
                 })
                 // In request order (`buffered`, not `buffer_unordered`).
                 .buffered(IMAGE_CALLS_AT_ONCE)
@@ -1078,7 +1094,7 @@ impl GenerationProvider for VertexProvider {
             .map(|_| ())
     }
 
-    fn validate(&self, request: &GenerationRequest) -> KalpaResult<()> {
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<AppliedParams> {
         let model = request.model.split().1;
         let wants = |m: Modality| {
             request
@@ -1086,18 +1102,25 @@ impl GenerationProvider for VertexProvider {
                 .as_ref()
                 .is_some_and(|all| all.contains(&m))
         };
-        if model.starts_with("gemini-omni") {
-            gemini::omni_body(model, request, false)?;
+        Ok(if model.starts_with("gemini-omni") {
+            gemini::omni_applied(&gemini::omni_body(model, request, false)?)
         } else if gemini::is_veo(model) || wants(Modality::Video) {
-            gemini::veo_body(request)?;
+            gemini::veo_applied(&gemini::veo_body(request)?)
         } else if model.starts_with("gemini") && (wants(Modality::Image) || model.contains("image"))
         {
-            gemini::generate_content_body(request)?;
-            gemini::image_count(request)?;
+            let body = gemini::generate_content_body(request)?;
+            gemini::image_applied(&body, Some(gemini::image_count(request)? as u32))
         } else if model.contains("imagen") {
-            imagen_body(request)?;
-        }
-        Ok(())
+            let (body, n) = imagen_body(request)?;
+            AppliedParams::read(
+                &body,
+                &["parameters.aspectRatio"],
+                &["parameters.sampleImageSize"],
+                Some(n),
+            )
+        } else {
+            AppliedParams::default()
+        })
     }
 }
 
@@ -1252,7 +1275,11 @@ impl VertexProvider {
     ) -> KalpaResult<GenerationResponse> {
         let (body, n) = imagen_body(request)?;
         let url = self.model_url(&self.location, model, "predict");
-        parse_imagen(model, n, self.post_json(url, &body).await?)
+        let reply = self
+            .post_json(url, &body)
+            .await
+            .map_err(|e| e.after_generating_submit("vertex", model))?;
+        parse_imagen(model, n, reply)
     }
 }
 
