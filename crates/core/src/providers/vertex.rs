@@ -1006,6 +1006,7 @@ impl GenerationProvider for VertexProvider {
             return Ok(SubmitOutcome::Sync(self.imagen(&model, request).await?));
         }
 
+        crate::params::plain_images_only(request, &model)?;
         let prompt = request.text_prompt()?;
         {
             let comp_req = CompletionRequest {
@@ -1106,6 +1107,7 @@ impl GenerationProvider for VertexProvider {
                 Some(n),
             )
         } else {
+            crate::params::plain_images_only(request, model)?;
             AppliedParams::default()
         })
     }
@@ -1164,6 +1166,7 @@ const IMAGEN_MAX_IMAGES: u32 = 4;
 fn imagen_body(request: &GenerationRequest) -> KalpaResult<(serde_json::Value, u32)> {
     use crate::params;
     let model = request.model.split().1;
+    params::plain_images_only(request, model)?;
     if let Some(part) = request
         .parts
         .iter()
