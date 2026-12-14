@@ -173,6 +173,11 @@ fn input_images(request: &GenerationRequest) -> KalpaResult<Vec<String>> {
             images.push(url.to_string());
         }
     }
+    crate::params::plain_images_counted(
+        request.params.as_ref(),
+        images.len(),
+        request.model.split().1,
+    )?;
     Ok(images)
 }
 
@@ -1142,6 +1147,23 @@ mod security_tests {
         assert!(input_images(&GenerationRequest::prompt("m", "go"))
             .unwrap()
             .is_empty());
+        // `params.image_url` counts as the one input image: a role other than
+        // a first frame is refused, not sent as the start.
+        let fallback = |roles: serde_json::Value| {
+            let mut r = GenerationRequest::prompt("m", "go");
+            r.params = Some(
+                serde_json::json!({"image_url": "https://example.com/a.png", "image_roles": roles}),
+            );
+            input_images(&r)
+        };
+        assert_eq!(
+            fallback(serde_json::json!(["first_frame"])).unwrap().len(),
+            1
+        );
+        assert!(matches!(
+            fallback(serde_json::json!(["asset"])),
+            Err(KalpaError::UnsupportedParameter { .. })
+        ));
     }
 
     fn with(model: &str, params: serde_json::Value, images: usize) -> GenerationRequest {

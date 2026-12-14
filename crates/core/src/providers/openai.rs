@@ -349,8 +349,16 @@ impl GenerationProvider for OpenAIProvider {
         "openai"
     }
 
+    /// Refused before admission what submit would refuse: image roles it
+    /// cannot place.
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<crate::provider::AppliedParams> {
+        crate::params::plain_images_only(request, request.model.split().1)?;
+        Ok(crate::provider::AppliedParams::default())
+    }
+
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let model = request.model.split().1.to_string();
+        crate::params::plain_images_only(request, &model)?;
         let prompt = request.text_prompt()?;
         let kind = media_kind(&model);
         let has_image = request
@@ -701,6 +709,25 @@ mod tests {
 
     fn provider(server: &MockServer) -> OpenAIProvider {
         OpenAIProvider::new("test-key".into()).with_base_url(format!("{}/v1/", server.uri()))
+    }
+
+    /// Image roles OpenAI cannot place are refused at admission, before any
+    /// charge or submit.
+    #[test]
+    fn validate_refuses_roles_it_cannot_place() {
+        let openai = OpenAIProvider::new("k".into());
+        let mut r = request(
+            "gpt-image-1",
+            json!({"image_roles": ["first_frame", "asset"]}),
+        );
+        r.parts.push(Part::image_url("https://example.com/a.png"));
+        r.parts.push(Part::image_url("https://example.com/b.png"));
+        assert!(matches!(
+            openai.validate(&r),
+            Err(KalpaError::UnsupportedParameter { .. })
+        ));
+        r.params = Some(json!({}));
+        assert!(openai.validate(&r).is_ok());
     }
 
     #[test]

@@ -276,6 +276,116 @@ pub(crate) fn seconds(params: Option<&Value>) -> KalpaResult<Option<u32>> {
     }
 }
 
+/// What an input image is for, in a video request (`image_roles`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageRole {
+    /// The video starts on it (image-to-video).
+    FirstFrame,
+    /// The video ends on it (with a first frame: interpolation).
+    LastFrame,
+    /// A subject, character or product to keep (Veo `referenceType: asset`).
+    Asset,
+    /// A look to follow (Veo `referenceType: style`).
+    Style,
+}
+
+/// The names `image_roles` takes.
+pub(crate) const IMAGE_ROLE_NAMES: &[&str] = &["first_frame", "last_frame", "asset", "style"];
+/// The most asset references a request may carry (Veo takes three).
+pub(crate) const MAX_ASSET_IMAGES: usize = 3;
+
+/// `image_roles`: one role per input image, in order. Absent: `None`, and
+/// the caller keeps its own reading of the images. Refused: anything but
+/// an array of known names as long as the images, two first or two last
+/// frames, a last frame without a first, more than
+/// [`MAX_ASSET_IMAGES`] assets or more than one style.
+pub(crate) fn image_roles(
+    params: Option<&Value>,
+    images: usize,
+) -> KalpaResult<Option<Vec<ImageRole>>> {
+    // Top level only: `image_config` holds image settings, not inputs.
+    let Some(value) = params.and_then(Value::as_object).and_then(|p| {
+        let set = |k: &str| p.get(k).filter(|v| !v.is_null());
+        set("image_roles").or_else(|| set("imageRoles"))
+    }) else {
+        return Ok(None);
+    };
+    let refuse = |why: String| KalpaError::unsupported("image_roles", why, IMAGE_ROLE_NAMES);
+    let names = value
+        .as_array()
+        .ok_or_else(|| refuse("must be an array with one role per input image".into()))?;
+    if names.len() != images {
+        return Err(refuse(format!(
+            "{} roles for {images} input images: give one role per image",
+            names.len()
+        )));
+    }
+    let roles = names
+        .iter()
+        .map(|n| match n.as_str().map(str::trim) {
+            Some("first_frame") => Ok(ImageRole::FirstFrame),
+            Some("last_frame") => Ok(ImageRole::LastFrame),
+            Some("asset") => Ok(ImageRole::Asset),
+            Some("style") => Ok(ImageRole::Style),
+            _ => Err(refuse(format!("{n} is not a role"))),
+        })
+        .collect::<KalpaResult<Vec<_>>>()?;
+    let count = |r: ImageRole| roles.iter().filter(|x| **x == r).count();
+    if count(ImageRole::FirstFrame) > 1 || count(ImageRole::LastFrame) > 1 {
+        return Err(refuse("at most one first_frame and one last_frame".into()));
+    }
+    if count(ImageRole::LastFrame) == 1 && count(ImageRole::FirstFrame) == 0 {
+        return Err(refuse(
+            "a last_frame needs a first_frame to start from".into(),
+        ));
+    }
+    if count(ImageRole::Asset) > MAX_ASSET_IMAGES {
+        return Err(refuse(format!(
+            "{} asset images; at most {MAX_ASSET_IMAGES}",
+            count(ImageRole::Asset)
+        )));
+    }
+    if count(ImageRole::Style) > 1 {
+        return Err(refuse("at most one style image".into()));
+    }
+    Ok(Some(roles))
+}
+
+/// For a model that reads its images one way only (each a plain input):
+/// `image_roles` naming anything but first frames is refused, so a last
+/// frame or a reference is never taken, charged and dropped.
+pub(crate) fn plain_images_only(
+    request: &crate::generation::GenerationRequest,
+    model: &str,
+) -> KalpaResult<()> {
+    let images = request
+        .parts
+        .iter()
+        .filter(|p| matches!(p, crate::generation::Part::Image { .. }))
+        .count();
+    plain_images_counted(request.params.as_ref(), images, model)
+}
+
+/// [`plain_images_only`] for a provider that counts its input images its own
+/// way (fal also takes `params.image_url`).
+pub(crate) fn plain_images_counted(
+    params: Option<&Value>,
+    images: usize,
+    model: &str,
+) -> KalpaResult<()> {
+    let Some(roles) = image_roles(params, images)? else {
+        return Ok(());
+    };
+    if roles.iter().all(|r| *r == ImageRole::FirstFrame) {
+        return Ok(());
+    }
+    Err(KalpaError::unsupported(
+        "image_roles",
+        format!("{model} takes no last frame or reference images"),
+        &["first_frame"],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +490,102 @@ mod tests {
         assert_eq!(res(json!({"size": "640x480"})).unwrap(), Some("720p"));
         assert_eq!(res(json!({"size": "5000x4000"})).unwrap(), Some("4k"));
         assert!(res(json!({"resolution": "8k"})).is_err());
+    }
+
+    #[test]
+    fn image_roles_place_every_image_once_or_are_refused() {
+        use ImageRole::*;
+        let roles = |v: Value, n: usize| image_roles(Some(&json!({"image_roles": v})), n);
+        assert_eq!(
+            image_roles(Some(&json!({})), 3).unwrap(),
+            None,
+            "absent: the caller's own reading"
+        );
+        assert_eq!(
+            roles(json!(["first_frame", "last_frame", "asset", "style"]), 4).unwrap(),
+            Some(vec![FirstFrame, LastFrame, Asset, Style])
+        );
+        assert_eq!(
+            roles(json!(["asset", "asset", "asset"]), 3).unwrap(),
+            Some(vec![Asset; 3])
+        );
+        assert_eq!(roles(json!([]), 0).unwrap(), Some(vec![]));
+        // Every list of up to four known names: accepted exactly when it
+        // keeps the rules, checked against a count of each role.
+        let names = ["first_frame", "last_frame", "asset", "style"];
+        for len in 0..=4u32 {
+            for code in 0..4u32.pow(len) {
+                let list: Vec<&str> = (0..len)
+                    .map(|i| names[(code / 4u32.pow(i) % 4) as usize])
+                    .collect();
+                let n = |r: &str| list.iter().filter(|x| **x == r).count();
+                let ok = n("first_frame") <= 1
+                    && n("last_frame") <= 1
+                    && (n("last_frame") == 0 || n("first_frame") == 1)
+                    && n("asset") <= MAX_ASSET_IMAGES
+                    && n("style") <= 1;
+                assert_eq!(roles(json!(list), list.len()).is_ok(), ok, "{list:?}");
+                assert!(
+                    roles(json!(list), list.len() + 1).is_err(),
+                    "one image unplaced: {list:?}"
+                );
+            }
+        }
+        for bad in [
+            json!("asset"),
+            json!([null]),
+            json!(["Asset"]),
+            json!({"0": "asset"}),
+        ] {
+            assert_eq!(unsupported(roles(bad, 1).unwrap_err()).0, "image_roles");
+        }
+    }
+
+    #[test]
+    fn a_model_without_roles_refuses_any_but_first_frames() {
+        use crate::generation::{GenerationRequest, Part};
+        let request = |images: usize, roles: Option<Value>| GenerationRequest {
+            model: "m".into(),
+            parts: std::iter::once(Part::text("p"))
+                .chain((0..images).map(|_| Part::image_url("data:image/png;base64,QQ")))
+                .collect(),
+            params: roles.map(|r| json!({"image_roles": r})),
+            response_modalities: None,
+        };
+        assert!(plain_images_only(&request(2, None), "m").is_ok());
+        assert!(
+            plain_images_only(
+                &request(2, Some(json!(["first_frame", "first_frame"]))),
+                "m"
+            )
+            .is_err(),
+            "two starts mean nothing"
+        );
+        assert!(plain_images_only(&request(1, Some(json!(["first_frame"]))), "m").is_ok());
+        assert!(plain_images_only(&request(0, Some(json!([]))), "m").is_ok());
+        for (n, refused) in [
+            (2, json!(["first_frame", "last_frame"])),
+            (1, json!(["asset"])),
+            (1, json!(["style"])),
+            (1, json!("first_frame")),
+            (1, json!([1])),
+            (2, json!(["first_frame"])), // one image unplaced
+        ] {
+            assert_eq!(
+                unsupported(plain_images_only(&request(n, Some(refused)), "m").unwrap_err()).0,
+                "image_roles"
+            );
+        }
+        // Only the top level is read: `image_config` holds settings, not inputs.
+        let mut nested = request(1, None);
+        nested.params = Some(json!({"image_config": {"image_roles": ["asset"]}}));
+        assert!(plain_images_only(&nested, "m").is_ok());
+        assert_eq!(image_roles(nested.params.as_ref(), 1).unwrap(), None);
+        // A null spelling does not hide the other one.
+        let both = json!({"image_roles": null, "imageRoles": ["asset"]});
+        assert_eq!(
+            image_roles(Some(&both), 1).unwrap(),
+            Some(vec![ImageRole::Asset])
+        );
     }
 }

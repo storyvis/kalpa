@@ -188,6 +188,7 @@ fn input_parts(parts: &[Part]) -> KalpaResult<Vec<Value>> {
 /// ratio the model does not make is refused (see [`crate::params`]).
 pub(crate) fn generate_content_body(request: &GenerationRequest) -> KalpaResult<Value> {
     let params = request.params.as_ref();
+    params::plain_images_only(request, request.model.split().1)?;
     let mut config = serde_json::Map::new();
     if let Some(modalities) = &request.response_modalities {
         let names: Vec<&str> = modalities
@@ -470,35 +471,65 @@ fn only_text_and_images(
 
 /// The `predictLongRunning` body for a Veo request. `params`: `seconds` (or
 /// `duration`), `size` (`"1280x720"`: aspect ratio and resolution),
-/// `aspect_ratio` (16:9 or 9:16), `resolution`, `negative_prompt`. One input
-/// image makes it image-to-video; more, or a ratio or size Veo does not
-/// make, is refused.
+/// `aspect_ratio` (16:9 or 9:16), `resolution`, `negative_prompt`, and
+/// `image_roles` ([`params::image_roles`]): what each input image is for,
+/// in order: the first frame (`image`), the last frame (`lastFrame`), and
+/// up to three `asset` and one `style` reference (`referenceImages`).
+/// Without `image_roles`, one input image is the first frame and more are
+/// refused, as is a ratio or size Veo does not make. Which combinations a
+/// model takes (references beside a first frame, a style on Veo 3) is the
+/// model's to refuse, with its reason.
 pub(crate) fn veo_body(request: &GenerationRequest) -> KalpaResult<Value> {
     let params = request.params.as_ref();
     let model = request.model.split().1;
-    only_text_and_images(request, model, 1)?;
+    let images: Vec<(Option<&str>, Option<&str>, Option<&str>)> = request
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Image {
+                url,
+                b64_data,
+                mime,
+            } => Some((url.as_deref(), b64_data.as_deref(), mime.as_deref())),
+            _ => None,
+        })
+        .collect();
+    let roles = params::image_roles(params, images.len())?;
+    // With roles, every image has a place; without, only a first frame.
+    only_text_and_images(
+        request,
+        model,
+        if roles.is_some() { images.len() } else { 1 },
+    )?;
     // The poll reads one video: more samples would be billed and lost.
     params::count(params, 1)?;
     let mut instance = json!({"prompt": request.text_prompt()?});
-    let image = request.parts.iter().find_map(|p| match p {
-        Part::Image {
-            url,
-            b64_data,
-            mime,
-        } => Some((url.as_deref(), b64_data.as_deref(), mime.as_deref())),
-        _ => None,
-    });
-    if let Some((url, b64, mime)) = image {
+    let roles = roles.unwrap_or_else(|| vec![params::ImageRole::FirstFrame; images.len()]);
+    let mut references = Vec::new();
+    for ((url, b64, mime), role) in images.into_iter().zip(roles) {
         let (mime, data) = match (b64, url.and_then(data_url)) {
             (Some(data), _) => (mime.unwrap_or("image/png"), data),
             (None, Some(inline)) => inline,
             (None, None) => {
                 return Err(bad_request(
-                    "veo takes its input image inline (base64 or a data: URL), not by URL",
+                    "veo takes its input images inline (base64 or a data: URL), not by URL",
                 ));
             }
         };
-        instance["image"] = json!({"bytesBase64Encoded": data, "mimeType": mime});
+        let image = json!({"bytesBase64Encoded": data, "mimeType": mime});
+        match role {
+            params::ImageRole::FirstFrame => instance["image"] = image,
+            params::ImageRole::LastFrame => instance["lastFrame"] = image,
+            params::ImageRole::Asset => {
+                references.push(json!({"image": image, "referenceType": "asset"}))
+            }
+            params::ImageRole::Style => {
+                references.push(json!({"image": image, "referenceType": "style"}))
+            }
+        }
+    }
+    if !references.is_empty() {
+        instance["referenceImages"] = Value::Array(references);
     }
 
     let mut parameters = serde_json::Map::new();
@@ -681,6 +712,7 @@ pub(crate) fn omni_body(
     by_reference: bool,
 ) -> KalpaResult<Value> {
     let params = request.params.as_ref();
+    params::plain_images_only(request, model)?;
     only_text_and_images(request, model, usize::MAX)?;
     params::count(params, 1)?;
     if param(params, &["negative_prompt", "negativePrompt"]).is_some() {
@@ -1787,5 +1819,146 @@ mod tests {
                 "parameters": {"aspectRatio": "9:16", "resolution": "1080p", "durationSeconds": 8},
             })
         );
+    }
+
+    fn veo_request(images: &[&str], params: Value) -> GenerationRequest {
+        let mut parts = vec![Part::text("a door opens")];
+        parts.extend(
+            images
+                .iter()
+                .map(|b| Part::image_url(format!("data:image/png;base64,{b}"))),
+        );
+        GenerationRequest {
+            model: "veo-3.1-generate-001".into(),
+            parts,
+            params: Some(params),
+            response_modalities: None,
+        }
+    }
+
+    fn inline(b64: &str) -> Value {
+        json!({"bytesBase64Encoded": b64, "mimeType": "image/png"})
+    }
+
+    #[test]
+    fn veo_takes_a_last_frame_and_reference_images_by_role() {
+        // First and last frame: interpolation.
+        let body = veo_body(&veo_request(
+            &["QQ", "Qg"],
+            json!({"image_roles": ["first_frame", "last_frame"]}),
+        ))
+        .unwrap();
+        assert_eq!(body["instances"][0]["image"], inline("QQ"));
+        assert_eq!(body["instances"][0]["lastFrame"], inline("Qg"));
+        assert!(body["instances"][0].get("referenceImages").is_none());
+        // In any order: the roles say which is which.
+        let body = veo_body(&veo_request(
+            &["Qg", "QQ"],
+            json!({"image_roles": ["last_frame", "first_frame"]}),
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                &body["instances"][0]["image"],
+                &body["instances"][0]["lastFrame"]
+            ),
+            (&inline("QQ"), &inline("Qg"))
+        );
+        // References in the order given, each with its type.
+        let body = veo_body(&veo_request(
+            &["QQ", "Qg", "Qw", "RA"],
+            json!({"image_roles": ["asset", "asset", "asset", "style"], "seconds": 8}),
+        ))
+        .unwrap();
+        assert!(body["instances"][0].get("image").is_none());
+        assert_eq!(
+            body["instances"][0]["referenceImages"],
+            json!([
+                {"image": inline("QQ"), "referenceType": "asset"},
+                {"image": inline("Qg"), "referenceType": "asset"},
+                {"image": inline("Qw"), "referenceType": "asset"},
+                {"image": inline("RA"), "referenceType": "style"},
+            ])
+        );
+        // Without roles, one image is the first frame (as before) and a
+        // second is refused; roles naming only first frames change nothing.
+        let one = veo_body(&veo_request(&["QQ"], json!({}))).unwrap();
+        assert_eq!(
+            one,
+            veo_body(&veo_request(
+                &["QQ"],
+                json!({"image_roles": ["first_frame"]})
+            ))
+            .unwrap()
+        );
+        assert_eq!(one["instances"][0]["image"], inline("QQ"));
+        assert!(veo_body(&veo_request(&["QQ", "Qg"], json!({}))).is_err());
+    }
+
+    #[test]
+    fn veo_refuses_roles_it_cannot_place() {
+        let refused = |images: &[&str], roles: Value| match veo_body(&veo_request(
+            images,
+            json!({"image_roles": roles}),
+        )) {
+            Err(KalpaError::UnsupportedParameter { param, .. }) => param,
+            other => panic!("{roles}: expected a refusal, got {other:?}"),
+        };
+        for (images, roles) in [
+            (&["QQ"][..], json!(["last_frame"])), // nothing to start from
+            (&["QQ", "Qg"][..], json!(["first_frame"])), // one role short
+            (&["QQ"][..], json!(["first_frame", "asset"])), // one role over
+            (&["QQ", "Qg"][..], json!(["first_frame", "first_frame"])), // two starts
+            (
+                &["QQ", "Qg", "Qw"][..],
+                json!(["first_frame", "last_frame", "last_frame"]),
+            ),
+            (
+                &["QQ", "Qg", "Qw", "RA"][..],
+                json!(["asset", "asset", "asset", "asset"]),
+            ),
+            (&["QQ", "Qg"][..], json!(["style", "style"])),
+            (&["QQ"][..], json!(["subject"])), // unknown
+            (&["QQ"][..], json!([7])),
+            (&["QQ"][..], json!("first_frame")), // not an array
+        ] {
+            assert_eq!(refused(images, roles), "image_roles");
+        }
+        // The same roles with both images inline are sent.
+        let inline = veo_request(
+            &["QQ", "Qg"],
+            json!({"image_roles": ["first_frame", "asset"]}),
+        );
+        assert!(veo_body(&inline).is_ok());
+        // A reference by plain URL cannot be sent inline: refused, not dropped.
+        let mut by_url = veo_request(&["QQ"], json!({"image_roles": ["first_frame", "asset"]}));
+        by_url
+            .parts
+            .push(Part::image_url("https://example.com/a.png"));
+        let err = veo_body(&by_url).unwrap_err().to_string();
+        assert!(err.contains("inline"), "{err}");
+    }
+
+    /// Every other Google body refuses a last frame or a reference rather
+    /// than sending the image as a plain input.
+    #[test]
+    fn bodies_without_roles_refuse_a_last_frame_or_reference() {
+        for roles in [
+            json!(["first_frame", "last_frame"]),
+            json!(["asset", "asset"]),
+        ] {
+            let mut request = veo_request(&["QQ", "Qg"], json!({"image_roles": roles}));
+            request.model = "gemini-3-pro-image".into();
+            assert!(
+                matches!(generate_content_body(&request), Err(KalpaError::UnsupportedParameter { ref param, .. }) if param == "image_roles")
+            );
+            request.model = "gemini-omni-1.2-flash".into();
+            assert!(
+                matches!(omni_body("gemini-omni-1.2-flash", &request, false), Err(KalpaError::UnsupportedParameter { ref param, .. }) if param == "image_roles")
+            );
+            // The same request to Veo is placed, not refused.
+            request.model = "veo-3.1-generate-001".into();
+            assert!(veo_body(&request).is_ok());
+        }
     }
 }

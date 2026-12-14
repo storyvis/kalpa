@@ -190,8 +190,16 @@ impl GenerationProvider for ClaudeProvider {
         "claude"
     }
 
+    /// Refused before admission what submit would refuse: image roles it
+    /// cannot place.
+    fn validate(&self, request: &GenerationRequest) -> KalpaResult<crate::provider::AppliedParams> {
+        crate::params::plain_images_only(request, request.model.split().1)?;
+        Ok(crate::provider::AppliedParams::default())
+    }
+
     async fn submit(&self, request: &GenerationRequest) -> KalpaResult<SubmitOutcome> {
         let model = request.model.split().1.to_string();
+        crate::params::plain_images_only(request, &model)?;
         let prompt = request.text_prompt()?;
 
         let comp_req = CompletionRequest {
